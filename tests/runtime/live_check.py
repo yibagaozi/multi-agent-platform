@@ -14,7 +14,8 @@ import runtime
 from runtime import config
 
 SYSTEM = """You are an agent working alone in a private workspace.
-Use the tools to complete the task, then reply with a short summary and no tool call.
+Use the tools to complete the task, then reply with a short summary and no tool call."""
+SKILLS = """
 Before a task that one of these skills covers, load it with read_skill:
 {skills}"""
 
@@ -22,8 +23,7 @@ Before a task that one of these skills covers, load it with read_skill:
 def run_agent(task: str, agent_id: str = "tester", max_turns: int = 20) -> str:
     """A minimal stand-in for module A: call the model, run its tool calls, repeat."""
     task_id = f"live-{int(time.time())}"
-    skills = "\n".join(f"- {s['name']}: {s['description']}" for s in runtime.list_skills(agent_id))
-    messages = [{"role": "system", "content": SYSTEM.format(skills=skills)},
+    messages = [{"role": "system", "content": _system_prompt(agent_id)},
                 {"role": "user", "content": task}]
     for _ in range(max_turns):
         reply = runtime.chat(messages, runtime.list_tools(), agent_id, task_id)
@@ -36,6 +36,14 @@ def run_agent(task: str, agent_id: str = "tester", max_turns: int = 20) -> str:
             print(f"    -> {'ok' if result.ok else result.error_type}: {result.output[:150]!r}")
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": result.output})
     return "Stopped at the turn limit"
+
+
+def _system_prompt(agent_id: str) -> str:
+    # The first version of the runtime has no skills, so the list is left out there.
+    if not hasattr(runtime, "list_skills"):
+        return SYSTEM
+    skills = "\n".join(f"- {s['name']}: {s['description']}" for s in runtime.list_skills(agent_id))
+    return SYSTEM + SKILLS.format(skills=skills)
 
 
 def _run(agent_id: str, task_id: str, call: dict) -> runtime.ToolResult:
@@ -62,7 +70,7 @@ def summary() -> None:
     """Count logged calls by kind and outcome, the raw material for module C's metrics."""
     lines = config.EVENT_LOG.read_text(encoding="utf-8").splitlines() if config.EVENT_LOG.exists() else []
     events = [json.loads(line) for line in lines]
-    counts = Counter((e["kind"], e["error_type"] or "ok") for e in events if e["task_id"].startswith("live-"))
+    counts = Counter((e["kind"], e["error_type"] or "ok") for e in events if str(e["task_id"]).startswith("live-"))
     print("\n== Event log")
     for (kind, outcome), count in sorted(counts.items()):
         print(f"  {kind:5} {outcome:18} {count}")
@@ -74,7 +82,8 @@ def main() -> None:
     if len(sys.argv) > 1:
         check("Task", lambda: run_agent(sys.argv[1]))
     else:
-        check("Plain chat", lambda: runtime.chat([{"role": "user", "content": "Reply with the word ok."}]).content)
+        check("Plain chat", lambda: runtime.chat([{"role": "user", "content": "Reply with the word ok."}],
+                                                  agent_id="tester", task_id="live-chat").content)
         check("Web search", lambda: runtime.execute_tool("tester", "live-web", "web_search",
                                                          {"query": "Python pathlib", "max_results": 2}).output[:200])
         check("Web fetch", lambda: runtime.execute_tool("tester", "live-web", "web_fetch",
