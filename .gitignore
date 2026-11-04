@@ -4,3 +4,4 @@ __pycache__/
 .env
 sandboxes/
 logs/
+.DS_Store
