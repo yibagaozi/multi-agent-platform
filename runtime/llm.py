@@ -23,7 +23,7 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
          agent_id: str | None = None, task_id: str | None = None,
          temperature: float = 0.7) -> LLMResponse:
     """Send one chat request. Raises if the API stays unreachable."""
-    body = {"model": config.LLM_MODEL, "messages": messages, "temperature": temperature}
+    body = {"model": config.LLM_MODEL, "messages": messages, "temperature": temperature, "max_tokens": config.LLM_MAX_TOKENS}
     if tools:
         # Send only the standard fields and leave out the critical flag.
         body["tools"] = [{"type": "function", "function": t["function"]} for t in tools]

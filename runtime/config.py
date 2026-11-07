@@ -15,4 +15,6 @@ LLM_TIMEOUT_S = 120
 # Character limits for tool output and log summaries.
 OUTPUT_LIMIT = 8000
 SUMMARY_LIMIT = 500
- 
+
+# Cap on generated tokens per reply, so a reply that never stops still ends in time.
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "8192"))
