@@ -2,15 +2,38 @@ import json
 
 import pytest
 
-from orchestrator import Agent, AgentSpec, InternalTool, ToolOutcome, ToolResult, error_fingerprint
+from orchestrator import (
+    ASK_HUMAN,
+    DEFAULT_APPROVAL_TOOLS,
+    Agent,
+    AgentSpec,
+    InternalTool,
+    ToolOutcome,
+    ToolResult,
+    error_fingerprint,
+)
 from orchestrator import agent as agent_mod
 from tests.fakes import FakeClock, FakeRuntime, call, fail, ok, say
 
 
 def make(rt, **spec_kw):
-    agent_kw = {k: spec_kw.pop(k) for k in ("internal_tools", "approver", "memory", "clock") if k in spec_kw}
+    agent_kw = {k: spec_kw.pop(k) for k in ("internal_tools", "memory", "clock") if k in spec_kw}
     spec = AgentSpec(agent_id="coder-1", system_prompt="You write code.", **spec_kw)
     return Agent(spec, rt, **agent_kw)
+
+
+def batch(*responses):
+    """One model response carrying the tool calls of several `call(...)` responses."""
+    resp = say("")
+    resp.tool_calls = [c for r in responses for c in r.tool_calls]
+    return resp
+
+
+def tool_names(schemas):
+    return [s["function"]["name"] for s in schemas]
+
+
+# --- basic loop --------------------------------------------------------------------------
 
 
 def test_final_answer_without_tools():
@@ -43,6 +66,18 @@ def test_failed_tool_result_is_labelled_for_the_model():
     make(rt).run("t-1", "read x")
 
     assert rt.chat_calls[1]["messages"][-1]["content"] == "[not_found] no such file"
+
+
+def test_history_is_kept_and_not_returned_again():
+    history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "sure"}]
+    rt = FakeRuntime([say("ok")])
+    res = make(rt).run("t-2", "next", history=history)
+
+    assert rt.chat_calls[0]["messages"][1:3] == history
+    assert res.new_messages[0] == {"role": "user", "content": "next"}
+
+
+# --- failures and guards -----------------------------------------------------------------
 
 
 def test_chat_exception_ends_run_instead_of_raising():
@@ -88,23 +123,15 @@ def test_deadline_checked_between_steps():
     assert res.duration_ms == 100_000
 
 
-def test_critical_tool_runs_after_human_approves():
-    seen = []
-    rt = FakeRuntime([call("git_push", {"branch": "main"}), say("pushed")])
-    res = make(rt, approver=lambda req: seen.append(req) or True).run("t-1", "push")
+def test_non_dict_args_rejected_before_runtime():
+    rt = FakeRuntime([call("read_file", "{not json"), say("ok")])
+    make(rt).run("t-1", "go")
 
-    assert [(c[0], c[2]) for c in rt.tool_calls] == [("git_push", False), ("git_push", True)]
-    assert seen[0].tool == "git_push" and seen[0].task_id == "t-1"
-    assert res.ok
+    assert rt.tool_calls == []
+    assert rt.chat_calls[1]["messages"][-2]["tool_calls"][0]["function"]["arguments"] == "{not json"
 
 
-def test_critical_tool_declined_without_approver():
-    rt = FakeRuntime([call("git_push"), say("ok, not pushing")])
-    res = make(rt).run("t-1", "push")
-
-    assert rt.tool_calls == [("git_push", {}, False)]
-    assert "declined" in rt.chat_calls[1]["messages"][-1]["content"]
-    assert res.ok
+# --- tool set ----------------------------------------------------------------------------
 
 
 def test_tool_outside_agent_subset_never_reaches_runtime():
@@ -112,8 +139,7 @@ def test_tool_outside_agent_subset_never_reaches_runtime():
     res = make(rt, tools=["read_file"]).run("t-1", "go")
 
     assert rt.tool_calls == []
-    names = [t["function"]["name"] for t in rt.chat_calls[0]["tools"]]
-    assert names == ["read_file"]
+    assert tool_names(rt.chat_calls[0]["tools"]) == ["read_file", ASK_HUMAN]
     assert "[invalid_args] Unknown tool `write_file`" in rt.chat_calls[1]["messages"][-1]["content"]
     assert res.ok
 
@@ -123,33 +149,36 @@ def test_unknown_tool_in_spec_fails_fast():
         make(FakeRuntime([]), tools=["read_fiel"])
 
 
-def test_non_dict_args_rejected_before_runtime():
-    rt = FakeRuntime([call("read_file", "{not json"), say("ok")])
-    make(rt).run("t-1", "go")
-
-    assert rt.tool_calls == []
-    assert rt.chat_calls[1]["messages"][-2]["tool_calls"][0]["function"]["arguments"] == "{not json"
-
-
 def test_internal_tool_is_handled_locally():
     got = []
-    ask = InternalTool(
-        schema={"type": "function", "function": {"name": "ask_human", "parameters": {"type": "object"}}},
+    lookup = InternalTool(
+        schema={"type": "function", "function": {"name": "lookup_config", "parameters": {"type": "object"}}},
         handler=lambda ctx, args: got.append((ctx.agent_id, ctx.task_id, args))
-        or ToolResult(True, "use port 8080", None, 0),
+        or ToolResult(True, "port=8080", None, 0),
     )
-    rt = FakeRuntime([call("ask_human", {"question": "which port?"}), say("ok")])
-    make(rt, internal_tools=[ask]).run("t-1", "go")
+    rt = FakeRuntime([call("lookup_config", {"key": "port"}), say("ok")])
+    make(rt, internal_tools=[lookup]).run("t-1", "go")
 
     assert rt.tool_calls == []
-    assert got == [("coder-1", "t-1", {"question": "which port?"})]
-    assert rt.chat_calls[1]["messages"][-1]["content"] == "use port 8080"
+    assert got == [("coder-1", "t-1", {"key": "port"})]
+    assert rt.chat_calls[1]["messages"][-1]["content"] == "port=8080"
 
 
 def test_internal_tool_name_clash_rejected():
     clash = InternalTool(schema={"function": {"name": "read_file"}}, handler=lambda c, a: ok())
     with pytest.raises(ValueError, match="clash"):
         make(FakeRuntime([]), internal_tools=[clash])
+
+
+def test_ask_human_name_is_reserved():
+    mine = InternalTool(schema={"function": {"name": ASK_HUMAN}}, handler=lambda c, a: ok())
+    with pytest.raises(ValueError, match="reserved"):
+        make(FakeRuntime([]), internal_tools=[mine])
+    with pytest.raises(ValueError, match="clash"):
+        make(FakeRuntime([], tools=("read_file", ASK_HUMAN)))
+
+
+# --- memory ------------------------------------------------------------------------------
 
 
 def test_memory_injected_into_system_prompt():
@@ -172,30 +201,195 @@ def test_memory_failure_does_not_sink_run():
     assert rt.chat_calls[0]["messages"][0]["content"] == "You write code."
 
 
-def test_history_is_kept_and_not_returned_again():
-    history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "sure"}]
-    rt = FakeRuntime([say("ok")])
-    res = make(rt).run("t-2", "next", history=history)
-
-    assert rt.chat_calls[0]["messages"][1:3] == history
-    assert res.new_messages[0] == {"role": "user", "content": "next"}
+# --- human in the loop -------------------------------------------------------------------
 
 
-def test_stuck_check_runs_after_whole_batch(monkeypatch):
-    monkeypatch.setattr(agent_mod, "repeated_error", lambda outcomes, limit: "fp")
-    two_calls = say("")
-    two_calls.tool_calls = [{"id": "a", "name": "read_file", "args": {}}, {"id": "b", "name": "read_file", "args": {}}]
-    rt = FakeRuntime([two_calls])
+def test_critical_tool_suspends_then_runs_after_approval():
+    rt = FakeRuntime([call("git_push", {"branch": "main"}, call_id="p1"), say("pushed")])
+    agent = make(rt)
+    res = agent.run("t-1", "push")
+
+    assert res.waiting_for_human and res.stop_reason == "waiting_human" and not res.ok
+    req = res.suspension.request
+    assert (req.kind, req.call_id, req.tool) == ("approval", "p1", "git_push")
+    assert rt.tool_calls == []  # on the approval list: paused before reaching B
+
+    done = agent.resume(res.suspension, approved=True)
+    assert rt.tool_calls == [("git_push", {"branch": "main"}, True)]
+    assert done.ok and done.output == "pushed"
+    assert [m["role"] for m in done.new_messages] == ["user", "assistant", "tool", "assistant"]
+
+
+def test_declined_approval_reaches_model_with_reason():
+    rt = FakeRuntime([call("git_push", call_id="p1"), say("ok, not pushing")])
+    agent = make(rt)
+    res = agent.resume(agent.run("t-1", "push").suspension, approved=False, answer="push to dev instead")
+
+    tool_msg = rt.chat_calls[1]["messages"][-1]
+    assert tool_msg["tool_call_id"] == "p1"
+    assert "declined" in tool_msg["content"] and "push to dev instead" in tool_msg["content"]
+    assert rt.tool_calls == []  # never reached B
+    assert res.ok
+
+
+def test_ask_human_suspends_and_answer_becomes_tool_result():
+    rt = FakeRuntime([call(ASK_HUMAN, {"question": "Which port?"}, call_id="q1"), say("using 8080")])
+    agent = make(rt)
+    res = agent.run("t-1", "start the server")
+
+    assert res.waiting_for_human and res.output == "Which port?"
+    assert res.suspension.request.kind == "question"
+    assert len(rt.chat_calls) == 1 and rt.tool_calls == []
+
+    done = agent.resume(res.suspension, answer="8080")
+    assert rt.chat_calls[1]["messages"][-1] == {"role": "tool", "tool_call_id": "q1", "content": "8080"}
+    assert done.ok
+
+
+def test_ask_human_without_question_is_invalid_args():
+    rt = FakeRuntime([call(ASK_HUMAN, {}), say("ok")])
     res = make(rt).run("t-1", "go")
 
-    assert res.stop_reason == "stuck" and res.error_fingerprint == "fp"
-    tool_ids = [m["tool_call_id"] for m in res.new_messages if m["role"] == "tool"]
-    assert tool_ids == ["a", "b"]  # every tool_call answered before stopping
+    assert not res.waiting_for_human and res.ok
+    assert rt.chat_calls[1]["messages"][-1]["content"].startswith("[invalid_args]")
+
+
+def test_ask_human_can_be_turned_off():
+    rt = FakeRuntime([call(ASK_HUMAN, {"question": "?"}), say("ok")])
+    res = make(rt, allow_ask_human=False).run("t-1", "go")
+
+    assert ASK_HUMAN not in tool_names(rt.chat_calls[0]["tools"])
+    assert not res.waiting_for_human
+    assert "Unknown tool" in rt.chat_calls[1]["messages"][-1]["content"]
+
+
+def test_rest_of_batch_runs_in_order_after_resume():
+    rt = FakeRuntime([batch(call("write_file", {"path": "a"}, call_id="w"),
+                            call("git_push", call_id="p"),
+                            call("read_file", {"path": "a"}, call_id="r")),
+                      say("done")])
+    agent = make(rt)
+    res = agent.run("t-1", "go")
+
+    assert [c[0] for c in rt.tool_calls] == ["write_file"]  # git_push paused, read_file waits
+    agent.resume(res.suspension, approved=True)
+
+    assert [(c[0], c[2]) for c in rt.tool_calls] == [
+        ("write_file", False), ("git_push", True), ("read_file", False)
+    ]
+    sent = rt.chat_calls[1]["messages"]
+    assert [m["tool_call_id"] for m in sent if m["role"] == "tool"] == ["w", "p", "r"]
+
+
+def test_two_critical_calls_in_one_batch_suspend_twice():
+    rt = FakeRuntime([batch(call("git_push", call_id="p1"), call("delete_file", {"path": "x"}, call_id="d1")),
+                      say("done")],
+                     tools=("git_push", "delete_file"))
+    agent = make(rt)
+    first = agent.run("t-1", "go")
+    second = agent.resume(first.suspension, approved=True)
+
+    assert second.waiting_for_human and second.suspension.request.tool == "delete_file"
+    done = agent.resume(second.suspension, approved=False)
+    assert done.ok and len(rt.chat_calls) == 2
+
+
+def test_default_approval_list_matches_the_critical_tools():
+    assert DEFAULT_APPROVAL_TOOLS == {"git_push", "delete_file"}
+
+
+def test_runtime_still_gates_critical_tools_missing_from_the_list():
+    rt = FakeRuntime([call("git_push", call_id="p1"), say("pushed")])
+    agent = make(rt, approval_tools=frozenset())
+    res = agent.run("t-1", "push")
+
+    assert res.waiting_for_human and res.suspension.request.tool == "git_push"
+    assert rt.tool_calls == [("git_push", {}, False)]  # B said needs_approval
+    agent.resume(res.suspension, approved=True)
+    assert rt.tool_calls[-1] == ("git_push", {}, True)
+
+
+def test_approval_list_can_add_a_non_critical_tool():
+    rt = FakeRuntime([call("write_file", {"path": "a"}, call_id="w"), say("ok")])
+    agent = make(rt, approval_tools=frozenset({"write_file"}))
+    res = agent.run("t-1", "write")
+
+    assert res.waiting_for_human and rt.tool_calls == []
+    agent.resume(res.suspension, approved=True)
+    assert rt.tool_calls == [("write_file", {"path": "a"}, True)]
+
+
+def test_ask_human_description_reaches_the_model():
+    rt = FakeRuntime([say("ok")])
+    make(rt).run("t-1", "go")
+
+    schema = next(s for s in rt.chat_calls[0]["tools"] if s["function"]["name"] == ASK_HUMAN)
+    assert "don't ask for permission" in schema["function"]["description"]
+    assert schema["function"]["parameters"]["required"] == ["question"]
+
+
+def test_resume_leaves_suspension_untouched():
+    rt = FakeRuntime([call(ASK_HUMAN, {"question": "?"}, call_id="q"), say("a"), say("b")])
+    agent = make(rt)
+    sus = agent.run("t-1", "go").suspension
+    before = len(sus.state.messages)
+
+    assert agent.resume(sus, answer="x").output == "a"
+    assert len(sus.state.messages) == before
+    assert agent.resume(sus, answer="y").output == "b"  # retrying works from the same point
+    assert rt.chat_calls[2]["messages"][-1]["content"] == "y"
+
+
+def test_steps_and_usage_carry_across_resume():
+    rt = FakeRuntime([call(ASK_HUMAN, {"question": "?"}, call_id="q"), call("read_file", {"path": "a"}, call_id="r")])
+    agent = make(rt, max_steps=2)
+    res = agent.resume(agent.run("t-1", "go").suspension, answer="x")
+
+    assert res.stop_reason == "max_steps" and res.steps == 2
+    assert res.usage == {"prompt_tokens": 20, "completion_tokens": 10}
+
+
+def test_duration_excludes_time_waiting_for_human():
+    clock = FakeClock()
+
+    def slow(args):
+        clock.t += 5
+        return ok()
+
+    rt = FakeRuntime([batch(call("read_file", {"path": "a"}, call_id="r"),
+                            call(ASK_HUMAN, {"question": "?"}, call_id="q")),
+                      say("done")],
+                     results={"read_file": slow})
+    agent = make(rt, clock=clock)
+    res = agent.run("t-1", "go")
+    clock.t += 1000  # the human takes a while
+    done = agent.resume(res.suspension, answer="x")
+
+    assert res.duration_ms == 5000
+    assert done.duration_ms == 5000
+
+
+def test_resume_on_another_agent_rejected():
+    rt = FakeRuntime([call(ASK_HUMAN, {"question": "?"})])
+    sus = make(rt).run("t-1", "go").suspension
+    other = Agent(AgentSpec(agent_id="researcher-1", system_prompt="x"), rt)
+    with pytest.raises(ValueError, match="coder-1"):
+        other.resume(sus, answer="x")
 
 
 # --- repeated-error detection ------------------------------------------------------------
 
 CODE_TOOLS = ("run_python", "run_tests", "update_file")
+
+
+def test_stuck_check_runs_after_whole_batch(monkeypatch):
+    monkeypatch.setattr(agent_mod, "repeated_error", lambda outcomes, limit: "fp")
+    rt = FakeRuntime([batch(call("read_file", call_id="a"), call("read_file", call_id="b"))])
+    res = make(rt).run("t-1", "go")
+
+    assert res.stop_reason == "stuck" and res.error_fingerprint == "fp"
+    tool_ids = [m["tool_call_id"] for m in res.new_messages if m["role"] == "tool"]
+    assert tool_ids == ["a", "b"]  # every tool_call answered before stopping
 
 
 def test_same_failure_three_times_in_a_row_stops_early():
@@ -232,15 +426,20 @@ def test_edit_between_failing_test_runs_is_debugging_not_stuck():
 
 def test_repeating_a_declined_critical_action_counts_as_stuck():
     rt = FakeRuntime([call("git_push", call_id=f"c{i}") for i in range(4)])
-    res = make(rt).run("t-1", "push")
+    agent = make(rt)
+    res = agent.run("t-1", "push")
+    while res.waiting_for_human:
+        res = agent.resume(res.suspension, approved=False)
 
     assert res.stop_reason == "stuck"
     assert res.error_fingerprint.startswith("git_push:needs_approval:")
+    assert len(rt.chat_calls) == 3
 
 
 def test_repeat_limit_is_configurable_and_zero_disables_it():
-    rt = FakeRuntime([call("git_push", call_id=f"c{i}") for i in range(3)])
-    res = make(rt, max_steps=3, max_repeat_errors=0).run("t-1", "push")
+    rt = FakeRuntime([call("run_python", {"code": "1/0"}, call_id=f"c{i}") for i in range(3)],
+                     tools=CODE_TOOLS, results={"run_python": fail("runtime_error")})
+    res = make(rt, max_steps=3, max_repeat_errors=0).run("t-1", "go")
 
     assert res.stop_reason == "max_steps"
 

@@ -2,11 +2,18 @@
 
 Every role (planner, coder, researcher, ...) runs on this one loop. Roles differ only in
 their `AgentSpec` (prompt, which of B's tools they see) and the internal tools passed in
-(ask_human, delegate, ... — handled by the orchestrator, never sent to module B).
+(delegate, ... — handled by the orchestrator, never sent to module B).
+
+Human-in-the-loop works by suspending the run, not by blocking a thread. When the model
+calls `ask_human` or a tool on the approval list (or B answers `needs_approval`), `run()`
+returns early with stop_reason="waiting_human" and a `Suspension` holding the whole run
+state as plain data. Once the human answers, `resume()` turns the answer into that tool
+call's result and carries on from exactly where the run stopped.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -18,7 +25,43 @@ from .contracts import LLMResponse, RuntimeAPI, ToolResult
 
 log = logging.getLogger(__name__)
 
-StopReason = Literal["final_answer", "max_steps", "deadline", "llm_error", "stuck"]
+StopReason = Literal["final_answer", "waiting_human", "max_steps", "deadline", "llm_error", "stuck"]
+
+ASK_HUMAN = "ask_human"
+
+# Tools that pause for a human before they run: the critical tools in module_api.md §6.
+# Keep it short; every entry costs a round trip to a person. B still blocks its own
+# critical tools even if one is missing here, so this list can add checks, never remove them.
+DEFAULT_APPROVAL_TOOLS = frozenset({"git_push", "delete_file"})
+
+# This text is all the model sees about when to ask, so it steers how often runs pause.
+ASK_HUMAN_DESCRIPTION = (
+    "Ask the human a question and pause until they reply. Use it only when you cannot do the "
+    "task correctly without their input: the request is ambiguous in a way that changes the "
+    "result, or you need something only they know (a preference, a target repo or branch, an "
+    "account). Don't ask about anything your other tools can find out, and don't ask for "
+    "permission to run a tool; risky actions are confirmed with the human automatically. For "
+    "small choices, pick a sensible default, say what you assumed, and keep going. Ask one "
+    "specific question, and offer options when there are any."
+)
+
+ASK_HUMAN_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": ASK_HUMAN,
+        "description": ASK_HUMAN_DESCRIPTION,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "One specific question; list the options if there are any.",
+                }
+            },
+            "required": ["question"],
+        },
+    },
+}
 
 
 @dataclass
@@ -27,10 +70,12 @@ class AgentSpec:
     system_prompt: str
     tools: list[str] | None = None  # names of B's tools this agent may use; None = all
     temperature: float = 0.7
-    max_steps: int = 20  # model calls per run
-    deadline_s: float | None = None  # wall-clock budget per run
+    max_steps: int = 20  # model calls per task, across resumes
+    deadline_s: float | None = None  # active-time budget per task; human wait excluded
     tool_timeout_s: int = 60
     max_repeat_errors: int = 3  # same failing call this many times in a row ends the run
+    allow_ask_human: bool = True
+    approval_tools: frozenset[str] = DEFAULT_APPROVAL_TOOLS  # pause for a human before running
 
 
 @dataclass
@@ -47,15 +92,6 @@ class InternalTool:
     handler: Callable[[ToolContext, dict], ToolResult]
 
 
-@dataclass
-class ApprovalRequest:
-    agent_id: str
-    task_id: str
-    tool: str
-    args: dict
-
-
-Approver = Callable[[ApprovalRequest], bool]  # blocks until a human answers
 MemoryProvider = Callable[[str, str], str]  # (agent_id, task text) -> lessons to inject
 
 
@@ -68,15 +104,53 @@ class ToolOutcome:
 
 
 @dataclass
+class HumanRequest:
+    kind: Literal["approval", "question"]
+    call_id: str  # the tool call the human's answer will be attached to
+    tool: str
+    args: dict
+    prompt: str  # what to show the human
+
+
+@dataclass
+class RunState:
+    """Everything needed to continue a run. Plain data, so it can be stored and resumed later."""
+
+    agent_id: str
+    task_id: str
+    messages: list[dict]  # full transcript, system message included
+    first_new: int  # index of this task's first message
+    queued: list[dict] = field(default_factory=list)  # tool calls left to run before the next model call
+    steps: int = 0
+    active_ms: int = 0  # time spent running; time waiting for a human is not counted
+    usage: dict = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
+    outcomes: list[ToolOutcome] = field(default_factory=list)
+    last_text: str = ""
+
+
+@dataclass
+class Suspension:
+    request: HumanRequest
+    state: RunState
+
+
+@dataclass
 class RunResult:
     ok: bool
     stop_reason: StopReason
-    output: str  # final answer, or why the run stopped
+    output: str  # final answer, the prompt for the human, or why the run stopped
     steps: int  # model calls made
-    duration_ms: int
+    duration_ms: int  # active time; time waiting for a human is not counted
     usage: dict
-    new_messages: list[dict] = field(default_factory=list)  # user msg onward; persist as history
+    # This task's messages from the user's message onward. Persist them as history once the
+    # run has finished; while it is waiting for a human, continue with resume() instead.
+    new_messages: list[dict] = field(default_factory=list)
     error_fingerprint: str | None = None  # the repeated failure, when stop_reason == "stuck"
+    suspension: Suspension | None = None  # set when stop_reason == "waiting_human"
+
+    @property
+    def waiting_for_human(self) -> bool:
+        return self.suspension is not None
 
 
 def error_fingerprint(outcome: ToolOutcome) -> str | None:
@@ -114,117 +188,168 @@ class Agent:
         runtime: RuntimeAPI,
         *,
         internal_tools: list[InternalTool] | None = None,
-        approver: Approver | None = None,
         memory: MemoryProvider | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.spec = spec
         self._rt = runtime
         self._internal = {_tool_name(t.schema): t for t in internal_tools or []}
-        self._approver = approver  # None means every critical action is declined
         self._memory = memory
         self._clock = clock
-        self._b_tools, self._schemas = self._build_toolset()
+        self._b_tools, self._all_tools, self._schemas = self._build_toolset()
 
     def run(self, task_id: str, user_input: str, history: list[dict] | None = None) -> RunResult:
         start = self._clock()
         messages = [self._system_message(user_input), *(history or [])]
-        first_new = len(messages)
+        state = RunState(self.spec.agent_id, task_id, messages, first_new=len(messages))
         messages.append({"role": "user", "content": user_input})
-        usage = {"prompt_tokens": 0, "completion_tokens": 0}
-        outcomes: list[ToolOutcome] = []
-        last_text = ""
+        return self._drive(state, start)
 
-        def finish(
-            ok: bool, reason: StopReason, output: str, steps: int, fingerprint: str | None = None
-        ) -> RunResult:
-            return RunResult(
-                ok=ok,
-                stop_reason=reason,
-                output=output,
-                steps=steps,
-                duration_ms=int((self._clock() - start) * 1000),
-                usage=usage,
-                new_messages=messages[first_new:],
-                error_fingerprint=fingerprint,
+    def resume(self, suspension: Suspension, *, answer: str = "", approved: bool = False) -> RunResult:
+        """Continue a run that stopped with stop_reason="waiting_human".
+
+        For a question, `answer` is the human's reply. For an approval, `approved` decides
+        whether the tool runs, and `answer` can carry the reason for a refusal. The
+        suspension itself is left untouched, so a failed resume can be retried from it.
+        """
+        state = copy.deepcopy(suspension.state)
+        if state.agent_id != self.spec.agent_id:
+            raise ValueError(f"suspension belongs to {state.agent_id}, not {self.spec.agent_id}")
+        start = self._clock()
+        req = suspension.request
+        if req.kind == "question":
+            result = ToolResult(True, answer.strip() or "(The human gave no answer.)", None, 0)
+        elif approved:
+            result = self._call_b(state.task_id, req.tool, req.args, approved=True)
+        else:
+            reason = f" Their reason: {answer.strip()}" if answer.strip() else ""
+            result = _error(
+                "needs_approval",
+                f"A human declined `{req.tool}`, so it was not executed.{reason} "
+                "Carry on without it, or explain why it is needed.",
             )
+        self._record(state, req.call_id, req.tool, req.args, result)
+        return self._drive(state, start)
 
+    # --- the loop ------------------------------------------------------------------------
+
+    def _drive(self, state: RunState, start: float) -> RunResult:
         # Guards are checked only between batches: every tool_call id in an assistant
         # message needs a matching tool message, or the next chat() call is rejected.
-        for step in range(1, self.spec.max_steps + 1):
-            if self._past_deadline(start):
-                return finish(False, "deadline", last_text or "Ran out of time.", step - 1)
+        while True:
+            while state.queued:
+                call = state.queued.pop(0)
+                outcome = self._dispatch(state.task_id, call)
+                if isinstance(outcome, HumanRequest):
+                    return self._suspend(state, outcome, start)
+                self._record(state, call.get("id", ""), call.get("name", ""), call.get("args"), outcome)
 
+            if state.outcomes:
+                fingerprint = repeated_error(state.outcomes, self.spec.max_repeat_errors)
+                if fingerprint:
+                    last, n = state.outcomes[-1], self.spec.max_repeat_errors
+                    log.warning("%s/%s stuck on %s", state.agent_id, state.task_id, fingerprint)
+                    output = (f"Stopped: `{last.name}` failed with {last.error_type} "
+                              f"{n} times in a row with the same arguments.")
+                    return self._finish(state, start, False, "stuck", output, fingerprint=fingerprint)
+
+            if state.steps >= self.spec.max_steps:
+                output = state.last_text or f"No final answer after {state.steps} steps."
+                return self._finish(state, start, False, "max_steps", output)
+            if self._past_deadline(state, start):
+                return self._finish(state, start, False, "deadline", state.last_text or "Ran out of time.")
+
+            state.steps += 1
             try:
                 resp = self._rt.chat(
-                    messages,
+                    state.messages,
                     self._schemas or None,
-                    agent_id=self.spec.agent_id,
-                    task_id=task_id,
+                    agent_id=state.agent_id,
+                    task_id=state.task_id,
                     temperature=self.spec.temperature,
                 )
             except Exception as exc:  # B already retried; don't multiply retries here
-                log.exception("chat failed for %s/%s", self.spec.agent_id, task_id)
-                return finish(False, "llm_error", f"Model call failed: {exc!r}", step)
+                log.exception("chat failed for %s/%s", state.agent_id, state.task_id)
+                return self._finish(state, start, False, "llm_error", f"Model call failed: {exc!r}")
 
-            _add_usage(usage, resp.usage)
-            messages.append(_assistant_message(resp))
+            _add_usage(state.usage, resp.usage)
+            state.messages.append(_assistant_message(resp))
             if resp.content:
-                last_text = resp.content
+                state.last_text = resp.content
             if not resp.tool_calls:
-                return finish(True, "final_answer", resp.content or "", step)
+                return self._finish(state, start, True, "final_answer", resp.content or "")
+            state.queued = list(resp.tool_calls)
 
-            for call in resp.tool_calls:
-                result = self._dispatch(task_id, call)
-                messages.append(_tool_message(call["id"], result))
-                args = call.get("args")
-                outcomes.append(
-                    ToolOutcome(call.get("name", ""), args if isinstance(args, dict) else {},
-                                result.ok, result.error_type)
-                )
+    def _record(self, state: RunState, call_id: str, name: str, args, result: ToolResult) -> None:
+        state.messages.append(_tool_message(call_id, result))
+        state.outcomes.append(
+            ToolOutcome(name, args if isinstance(args, dict) else {}, result.ok, result.error_type)
+        )
 
-            fingerprint = repeated_error(outcomes, self.spec.max_repeat_errors)
-            if fingerprint:
-                last, n = outcomes[-1], self.spec.max_repeat_errors
-                log.warning("%s/%s stuck on %s", self.spec.agent_id, task_id, fingerprint)
-                output = (f"Stopped: `{last.name}` failed with {last.error_type} "
-                          f"{n} times in a row with the same arguments.")
-                return finish(False, "stuck", output, step, fingerprint)
+    def _suspend(self, state: RunState, request: HumanRequest, start: float) -> RunResult:
+        log.info("%s/%s waiting for human (%s)", state.agent_id, state.task_id, request.kind)
+        return self._finish(state, start, False, "waiting_human", request.prompt,
+                            suspension=Suspension(request, state))
 
-        n = self.spec.max_steps
-        return finish(False, "max_steps", last_text or f"No final answer after {n} steps.", n)
+    def _finish(
+        self,
+        state: RunState,
+        start: float,
+        ok: bool,
+        reason: StopReason,
+        output: str,
+        *,
+        fingerprint: str | None = None,
+        suspension: Suspension | None = None,
+    ) -> RunResult:
+        state.active_ms += int((self._clock() - start) * 1000)
+        return RunResult(
+            ok=ok,
+            stop_reason=reason,
+            output=output,
+            steps=state.steps,
+            duration_ms=state.active_ms,
+            usage=dict(state.usage),
+            new_messages=state.messages[state.first_new:],
+            error_fingerprint=fingerprint,
+            suspension=suspension,
+        )
+
+    def _past_deadline(self, state: RunState, start: float) -> bool:
+        limit = self.spec.deadline_s
+        return limit is not None and state.active_ms / 1000 + self._clock() - start >= limit
 
     # --- tool dispatch -------------------------------------------------------------------
 
-    def _dispatch(self, task_id: str, call: dict) -> ToolResult:
-        name, args = call.get("name", ""), call.get("args")
+    def _dispatch(self, task_id: str, call: dict) -> ToolResult | HumanRequest:
+        name, args, call_id = call.get("name", ""), call.get("args"), call.get("id", "")
         if not isinstance(args, dict):
             return _error("invalid_args", f"Arguments for `{name}` must be a JSON object.")
+
+        if name == ASK_HUMAN and self.spec.allow_ask_human:
+            question = args.get("question")
+            if not isinstance(question, str) or not question.strip():
+                return _error("invalid_args", "`ask_human` needs a non-empty `question` string.")
+            return HumanRequest("question", call_id, name, args, question.strip())
+
         if name in self._internal:
             return self._run_internal(task_id, name, args)
         if name not in self._b_tools:
-            available = ", ".join(sorted(self._b_tools | self._internal.keys()))
+            available = ", ".join(sorted(self._all_tools))
             return _error("invalid_args", f"Unknown tool `{name}`. Available: {available}")
 
+        if name in self.spec.approval_tools:
+            return self._approval_request(call_id, name, args)
         result = self._call_b(task_id, name, args, approved=False)
-        if result.error_type == "needs_approval":
-            result = self._seek_approval(task_id, name, args)
+        if result.error_type == "needs_approval":  # B is the last gate even when our list misses a tool
+            log.warning("`%s` needed approval but is not in approval_tools", name)
+            return self._approval_request(call_id, name, args)
         return result
 
-    def _seek_approval(self, task_id: str, name: str, args: dict) -> ToolResult:
-        granted = False
-        if self._approver is not None:
-            try:
-                granted = bool(self._approver(ApprovalRequest(self.spec.agent_id, task_id, name, args)))
-            except Exception:
-                log.exception("approver failed; treating %s as declined", name)
-        if granted:
-            return self._call_b(task_id, name, args, approved=True)
-        return _error(
-            "needs_approval",
-            f"A human declined `{name}`, so it was not executed. "
-            "Carry on without it, or explain why it is needed.",
-        )
+    def _approval_request(self, call_id: str, name: str, args: dict) -> HumanRequest:
+        shown = json.dumps(args, ensure_ascii=False)[:500]
+        prompt = f"{self.spec.agent_id} wants to run `{name}` with {shown}. Allow?"
+        return HumanRequest("approval", call_id, name, args, prompt)
 
     def _call_b(self, task_id: str, name: str, args: dict, *, approved: bool) -> ToolResult:
         try:
@@ -245,7 +370,10 @@ class Agent:
 
     # --- setup ---------------------------------------------------------------------------
 
-    def _build_toolset(self) -> tuple[set[str], list[dict]]:
+    def _build_toolset(self) -> tuple[set[str], set[str], list[dict]]:
+        if ASK_HUMAN in self._internal:
+            raise ValueError(f"`{ASK_HUMAN}` is reserved for the agent loop")
+
         b_schemas = self._rt.list_tools()
         b_names = {_tool_name(s) for s in b_schemas}
         if self.spec.tools is not None:
@@ -254,10 +382,18 @@ class Agent:
                 raise ValueError(f"{self.spec.agent_id}: runtime has no tools {sorted(unknown)}")
             b_schemas = [s for s in b_schemas if _tool_name(s) in self.spec.tools]
             b_names = set(self.spec.tools)
-        clash = b_names & self._internal.keys()
+
+        local_names = set(self._internal) | {ASK_HUMAN}
+        clash = b_names & local_names
         if clash:
-            raise ValueError(f"internal tools clash with runtime tools: {sorted(clash)}")
-        return b_names, b_schemas + [t.schema for t in self._internal.values()]
+            raise ValueError(f"orchestrator tools clash with runtime tools: {sorted(clash)}")
+
+        schemas = b_schemas + [t.schema for t in self._internal.values()]
+        all_names = b_names | set(self._internal)
+        if self.spec.allow_ask_human:
+            schemas.append(ASK_HUMAN_SCHEMA)
+            all_names.add(ASK_HUMAN)
+        return b_names, all_names, schemas
 
     def _system_message(self, user_input: str) -> dict:
         content = self.spec.system_prompt
@@ -270,10 +406,6 @@ class Agent:
             if recalled.strip():
                 content += "\n\n## Lessons from your past tasks\n" + recalled.strip()
         return {"role": "system", "content": content}
-
-    def _past_deadline(self, start: float) -> bool:
-        limit = self.spec.deadline_s
-        return limit is not None and self._clock() - start >= limit
 
 
 # --- message helpers ---------------------------------------------------------------------

@@ -1,11 +1,15 @@
 """Module A: orchestration — routing, delegation, the agent loop, and human interaction."""
 
 from .agent import (
+    ASK_HUMAN,
+    DEFAULT_APPROVAL_TOOLS,
     Agent,
     AgentSpec,
-    ApprovalRequest,
+    HumanRequest,
     InternalTool,
     RunResult,
+    RunState,
+    Suspension,
     ToolContext,
     ToolOutcome,
     error_fingerprint,
@@ -14,13 +18,17 @@ from .agent import (
 from .contracts import LLMResponse, RuntimeAPI, ToolResult, load_runtime
 
 __all__ = [
+    "ASK_HUMAN",
+    "DEFAULT_APPROVAL_TOOLS",
     "Agent",
     "AgentSpec",
-    "ApprovalRequest",
+    "HumanRequest",
     "InternalTool",
     "LLMResponse",
     "RunResult",
+    "RunState",
     "RuntimeAPI",
+    "Suspension",
     "ToolContext",
     "ToolOutcome",
     "ToolResult",
