@@ -1,6 +1,6 @@
 """The generic agent loop: call the model -> run its tool calls -> feed results back -> repeat.
 
-Every role (planner, coder, researcher, ...) runs on this one loop. Roles differ only in
+Every role (PM, developer, QA, ...) runs on this one loop. Roles differ only in
 their `AgentSpec` (prompt, which of B's tools they see) and the internal tools passed in
 (delegate, ... — handled by the orchestrator, never sent to module B).
 
@@ -25,7 +25,9 @@ from .contracts import LLMResponse, RuntimeAPI, ToolResult
 
 log = logging.getLogger(__name__)
 
-StopReason = Literal["final_answer", "waiting_human", "max_steps", "deadline", "llm_error", "stuck"]
+StopReason = Literal[
+    "final_answer", "waiting_human", "max_steps", "deadline", "llm_error", "stuck", "crash", "queue_timeout"
+]
 
 ASK_HUMAN = "ask_human"
 

@@ -49,6 +49,24 @@ class RuntimeAPI(Protocol):
         temperature: float = 0.7,
     ) -> LLMResponse: ...
 
+    # Used by the team layer, not by a single agent.
+
+    def create_sandbox(self, agent_id: str): ...  # -> SandboxInfo with .workspace_dir
+
+    def log_event(
+        self,
+        kind: str,
+        name: str,
+        agent_id: str | None,
+        task_id: str | None,
+        start: float,  # time.time() when the call began
+        ok: bool = True,
+        error_type: str | None = None,
+        args: object = "",
+        output: object = "",
+        tokens: dict | None = None,
+    ) -> dict: ...
+
 
 def load_runtime() -> RuntimeAPI:
     """Return module B's real implementation."""

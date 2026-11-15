@@ -1,0 +1,506 @@
+import threading
+import time
+
+import pytest
+
+from orchestrator import ASK_HUMAN, ASK_PM, DELEGATE, NO_HUMAN, Team, software_team
+from orchestrator.cli import handle
+from orchestrator.team import _reaches, _recent
+from tests.fakes import ALL_TOOLS, FakeRuntime, call, ok, say
+
+
+def make(responses, tmp_path, scripts=None, results=None, **kw):
+    rt = FakeRuntime(responses, tools=ALL_TOOLS, root=tmp_path, scripts=scripts, results=results)
+    kw.setdefault("id_prefix", "t")
+    return rt, Team(rt, **kw)
+
+
+def delegate(*pairs, call_id="d1"):
+    return call(DELEGATE, {"assignments": [{"agent": a, "task": t} for a, t in pairs]}, call_id=call_id)
+
+
+def task_events(rt):
+    return [(e["name"], e["task_id"], e["agent_id"], e["ok"], e["error_type"])
+            for e in rt.events if e["kind"] == "task"]
+
+
+def calls_by(rt, agent):
+    return [c for c in rt.chat_calls if c["agent_id"] == agent]
+
+
+def last_message(rt, i):
+    return rt.chat_calls[i]["messages"][-1]["content"]
+
+
+def tool_names(chat_call):
+    return {t["function"]["name"] for t in chat_call["tools"]}
+
+
+# --- roles and permissions ---------------------------------------------------------------
+
+
+def test_default_team_is_a_pm_three_developers_and_qa(tmp_path):
+    _, team = make([], tmp_path)
+    assert list(team.members) == ["pm", "dev-1", "dev-2", "dev-3", "qa"]
+    assert [a for a, _ in software_team(devs=2)] == ["pm", "dev-1", "dev-2", "qa"]
+
+
+def test_who_may_delegate_to_whom(tmp_path):
+    _, team = make([], tmp_path)
+    assert team.members["pm"].delegates_to == {"dev-1", "dev-2", "dev-3", "qa"}
+    assert team.members["dev-1"].delegates_to == {"qa"}
+    assert team.members["qa"].delegates_to == {"dev-1", "dev-2", "dev-3"}
+
+
+def test_each_role_sees_its_own_tools(tmp_path):
+    rt, team = make([say("a"), say("b"), say("c")], tmp_path)
+    for agent in ("pm", "dev-1", "qa"):
+        team.direct_message(agent, "hi")
+    pm, dev, qa = (tool_names(calls_by(rt, a)[0]) for a in ("pm", "dev-1", "qa"))
+
+    assert {"web_search", DELEGATE, ASK_HUMAN} <= pm and not {"run_python", ASK_PM} & pm
+    assert {"run_python", "run_tests", DELEGATE, ASK_PM} <= dev and not {ASK_HUMAN, "git_push"} & dev
+    assert {"run_tests", "git_push", DELEGATE, ASK_PM} <= qa and ASK_HUMAN not in qa
+
+
+@pytest.mark.parametrize("bad, expected", [
+    (delegate(("pm", "x")), "yourself"),
+    (delegate(("nobody", "x")), "You cannot delegate to `nobody`"),
+    (delegate(("dev-1", "  ")), "must describe"),
+    (delegate(("dev-1", "a"), ("dev-1", "b")), "different teammate"),
+    (call(DELEGATE, {"assignments": []}, call_id="d1"), "at least one"),
+])
+def test_bad_delegations_are_refused_without_running_anyone(tmp_path, bad, expected):
+    rt, team = make([bad, say("ok")], tmp_path)
+    team.assign("go")
+
+    assert [c["agent_id"] for c in rt.chat_calls] == ["pm", "pm"]
+    assert expected in last_message(rt, 1)
+    assert [e[0] for e in task_events(rt)] == ["goal"]
+
+
+def test_developers_cannot_delegate_to_each_other(tmp_path):
+    rt, team = make([delegate(("dev-2", "help me")), say("did it alone")], tmp_path)
+    team.direct_message("dev-1", "go")
+    assert "You cannot delegate to `dev-2`. You can delegate to: qa." in last_message(rt, 1)
+
+
+def test_single_form_arguments_still_work(tmp_path):
+    rt, team = make([call(DELEGATE, {"agent": "dev-1", "task": "x"}, call_id="d1"), say("x done"), say("ok")],
+                    tmp_path)
+    team.assign("go")
+    assert [c["agent_id"] for c in rt.chat_calls] == ["pm", "dev-1", "pm"]
+
+
+def test_delegation_depth_is_limited(tmp_path):
+    rt, team = make([delegate(("qa", "test it")), delegate(("dev-1", "fix"), call_id="d2"),
+                     say("could not send it back"), say("done")], tmp_path, max_depth=1)
+    team.assign("go")
+    assert "nested too deep" in last_message(rt, 2)
+
+
+# --- delegation --------------------------------------------------------------------------
+
+
+def test_goal_is_delegated_and_both_tasks_are_logged(tmp_path):
+    rt, team = make([delegate(("dev-1", "write fib.py")), say("fib.py written"), say("All done.")], tmp_path)
+    res = team.assign("Build fib")
+
+    assert res.ok and res.output == "All done."
+    assert [c["agent_id"] for c in rt.chat_calls] == ["pm", "dev-1", "pm"]
+    assert last_message(rt, 1) == "Task from pm:\nwrite fib.py"
+    assert rt.chat_calls[1]["messages"][0]["content"].startswith("You are a developer")
+    assert last_message(rt, 2).startswith("dev-1 finished sub-task t-1.1:\nfib.py written")
+    assert task_events(rt) == [("subtask", "t-1.1", "dev-1", True, None), ("goal", "t-1", "pm", True, None)]
+
+
+def test_pm_can_answer_without_delegating(tmp_path):
+    rt, team = make([say("A list keeps order; a set does not.")], tmp_path)
+    res = team.assign("What is the difference between a list and a set?")
+    assert res.ok and [c["agent_id"] for c in rt.chat_calls] == ["pm"]
+
+
+def test_parallel_assignments_really_run_at_the_same_time(tmp_path):
+    meet = threading.Barrier(2, timeout=5)  # only passes if both developers are inside run_python at once
+
+    def rendezvous(args):
+        meet.wait()
+        return ok("ran")
+
+    scripts = {
+        "pm": [delegate(("dev-1", "part a"), ("dev-2", "part b")), say("both done")],
+        "dev-1": [call("run_python", {"code": "a"}, call_id="r1"), say("a done")],
+        "dev-2": [call("run_python", {"code": "b"}, call_id="r2"), say("b done")],
+    }
+    rt, team = make([], tmp_path, scripts=scripts, results={"run_python": rendezvous})
+    res = team.assign("build both parts")
+
+    assert res.ok
+    for dev in ("dev-1", "dev-2"):
+        assert calls_by(rt, dev)[1]["messages"][-1]["content"] == "ran"
+    combined = calls_by(rt, "pm")[1]["messages"][-1]["content"]
+    assert "dev-1 finished sub-task t-1.1:\na done" in combined
+    assert "dev-2 finished sub-task t-1.2:\nb done" in combined
+    assert sorted(task_events(rt)) == [("goal", "t-1", "pm", True, None),
+                                       ("subtask", "t-1.1", "dev-1", True, None),
+                                       ("subtask", "t-1.2", "dev-2", True, None)]
+
+
+def test_one_failed_parallel_task_marks_the_delegation_failed(tmp_path):
+    scripts = {
+        "pm": [delegate(("dev-1", "a"), ("dev-2", "b")), say("dev-2 needs help")],
+        "dev-1": [say("a done")],
+        "dev-2": [RuntimeError("api down"), RuntimeError("still down")],
+    }
+    rt, team = make([], tmp_path, scripts=scripts)
+    team.assign("go")
+
+    combined = calls_by(rt, "pm")[1]["messages"][-1]["content"]
+    assert combined.startswith("[runtime_error] dev-1 finished sub-task t-1.1")
+    assert "dev-2 could not finish sub-task t-1.2 (llm_error)" in combined
+
+
+def test_qa_sends_bugs_straight_to_the_developer(tmp_path):
+    rt, team = make([delegate(("qa", "test the calculator")), delegate(("dev-1", "add() returns a-b"), call_id="d2"),
+                     say("fixed add()"), say("all tests pass"), say("Shipped.")], tmp_path)
+    team.assign("build a calculator")
+
+    assert [c["agent_id"] for c in rt.chat_calls] == ["pm", "qa", "dev-1", "qa", "pm"]
+    assert [e[1:3] for e in task_events(rt)] == [("t-1.1.1", "dev-1"), ("t-1.1", "qa"), ("t-1", "pm")]
+
+
+# --- waiting in line ---------------------------------------------------------------------
+
+
+def wait_until(condition, timeout=5):
+    end = time.time() + timeout
+    while time.time() < end:
+        if condition():
+            return
+        time.sleep(0.01)
+    raise AssertionError("condition never held")
+
+
+def gates(ref, **conditions):
+    """A run_python fake that blocks until a condition on the team holds, picked by its `code`.
+
+    Threads are scheduled however the OS likes; gates pin down the order these tests need.
+    """
+    def run(args):
+        wait_until(lambda: conditions[args["code"]](ref["team"]))
+        return ok("ready")
+    return run
+
+
+def test_waiting_on_someone_who_waits_on_you_is_refused(tmp_path):
+    rt, team = make([delegate(("qa", "test my code")), delegate(("dev-1", "fix the bug"), call_id="d2"),
+                     say("add() is wrong: it subtracts"), say("fixed after QA's report")], tmp_path)
+    team.direct_message("dev-1", "build add()")
+
+    assert "dev-1 is waiting on you, directly or through a teammate" in last_message(rt, 2)
+    assert "add() is wrong" in last_message(rt, 3)  # the bug report reached dev-1 as QA's result
+
+
+def test_busy_teammate_takes_the_task_once_free(tmp_path):
+    ref = {}
+    scripts = {
+        "pm": [delegate(("dev-1", "build a"), ("qa", "test b")), say("all done")],
+        "dev-1": [call("run_python", {"code": "qa-in-line"}, call_id="r1"), say("a built"), say("fixed b")],
+        "qa": [call("run_python", {"code": "dev-busy"}, call_id="r2"), delegate(("dev-1", "fix b"), call_id="d2"),
+               say("b passes now")],
+    }
+    rt, team = make([], tmp_path, scripts=scripts, results={"run_python": gates(
+        ref, **{"dev-busy": lambda t: "dev-1" in t._busy, "qa-in-line": lambda t: len(t._lines.get("dev-1", ()))})})
+    ref["team"] = team
+
+    assert team.assign("go").ok
+    assert calls_by(rt, "dev-1")[2]["messages"][-1]["content"] == "Task from qa:\nfix b"
+    assert calls_by(rt, "qa")[2]["messages"][-1]["content"].startswith("dev-1 finished sub-task t-1.2.1:\nfixed b")
+    assert ("subtask", "t-1.2.1", "dev-1", True, None) in task_events(rt)
+    assert all(not edges for edges in team._waits.values())  # every wait edge removed afterwards
+
+
+def test_cycle_through_a_sibling_is_refused(tmp_path):
+    # pm runs dev-1 and qa in parallel; dev-1 lines up for qa; qa then wants dev-1 -> cycle.
+    ref = {}
+    scripts = {
+        "pm": [delegate(("dev-1", "build a"), ("qa", "prepare tests")), say("all done")],
+        "dev-1": [call("run_python", {"code": "qa-busy"}, call_id="r1"), delegate(("qa", "test a"), call_id="d2"),
+                  say("a built and tested")],
+        "qa": [call("run_python", {"code": "dev-waits-on-qa"}, call_id="r2"),
+               delegate(("dev-1", "explain a"), call_id="d3"), say("tests prepared"), say("a passes")],
+    }
+    rt, team = make([], tmp_path, scripts=scripts, results={"run_python": gates(
+        ref, **{"qa-busy": lambda t: "qa" in t._busy,
+                "dev-waits-on-qa": lambda t: "qa" in t._waits.get("dev-1", set())})})
+    ref["team"] = team
+
+    assert team.assign("go").ok
+    assert "dev-1 is waiting on you" in calls_by(rt, "qa")[2]["messages"][-1]["content"]
+    assert ("subtask", "t-1.1.1", "qa", True, None) in task_events(rt)  # dev-1's request ran after qa's own task
+
+
+def test_waiting_in_line_has_a_time_limit(tmp_path):
+    ref = {}
+    scripts = {
+        "pm": [delegate(("dev-1", "build a"), ("qa", "test b")), say("reported")],
+        "dev-1": [call("run_python", {"code": "qa-gave-up"}, call_id="r1"), say("a built")],
+        "qa": [call("run_python", {"code": "dev-busy"}, call_id="r2"), delegate(("dev-1", "fix b"), call_id="d2"),
+               say("dev-1 never got to it")],
+    }
+    rt, team = make([], tmp_path, scripts=scripts, queue_timeout_s=0.2, results={"run_python": gates(
+        ref, **{"dev-busy": lambda t: "dev-1" in t._busy,
+                "qa-gave-up": lambda t: any(e["error_type"] == "queue_timeout" for e in ref["rt"].events)})})
+    ref.update(team=team, rt=rt)
+
+    assert team.assign("go").ok
+    assert ("subtask", "t-1.2.1", "dev-1", False, "queue_timeout") in task_events(rt)
+    assert "dev-1 could not finish sub-task t-1.2.1 (queue_timeout)" in calls_by(rt, "qa")[2]["messages"][-1]["content"]
+
+
+def test_reaches_follows_wait_edges():
+    waits = {"pm": {"dev-1", "qa"}, "dev-1": {"qa"}}
+    assert _reaches(waits, "pm", "qa") and _reaches(waits, "dev-1", "qa")
+    assert not _reaches(waits, "qa", "dev-1")
+    assert not _reaches({}, "qa", "dev-1")
+
+
+def test_task_ids_count_up(tmp_path):
+    rt, team = make([delegate(("dev-1", "a")), say("a done"), delegate(("qa", "check"), call_id="d2"),
+                     say("checked"), say("done"), say("second goal")], tmp_path)
+    team.assign("first")
+    team.assign("second")
+    assert [e[1] for e in task_events(rt)] == ["t-1.1", "t-1.2", "t-1", "t-2"]
+
+
+# --- asking the PM -----------------------------------------------------------------------
+
+
+def test_developer_question_is_answered_by_the_pm(tmp_path):
+    rt, team = make([delegate(("dev-1", "start the server")), call(ASK_PM, {"question": "Which port?"}, call_id="q"),
+                     say("Use 8080."), say("server runs on 8080"), say("done")], tmp_path)
+    team.assign("build the server")
+
+    assert [c["agent_id"] for c in rt.chat_calls] == ["pm", "dev-1", "pm", "dev-1", "pm"]
+    consult = rt.chat_calls[2]
+    assert consult["task_id"] == "t-1.1"
+    prompt = consult["messages"][-1]["content"]
+    assert prompt.startswith("dev-1 is blocked on t-1.1 and asks you:\nWhich port?")
+    assert "Their task:\nTask from pm:\nstart the server" in prompt
+    assert "The overall goal:\nbuild the server" in prompt
+    assert last_message(rt, 3) == "Use 8080."
+    assert [e[0] for e in task_events(rt)] == ["subtask", "goal"]  # a question is not a task
+
+
+def test_pm_asks_the_human_when_it_cannot_decide(tmp_path):
+    asked = []
+    rt, team = make([delegate(("dev-1", "build the db layer")),
+                     call(ASK_PM, {"question": "SQLite or Postgres?"}, call_id="q"),
+                     call(ASK_HUMAN, {"question": "Which database should we use?"}, call_id="h"),
+                     say("Use Postgres."), say("built on Postgres"), say("done")],
+                    tmp_path, human=lambda aid, req: asked.append((aid, req.prompt)) or {"answer": "Postgres"})
+    team.assign("build the app")
+
+    assert asked == [("pm", "Which database should we use?")]
+    assert last_message(rt, 4) == "Use Postgres."
+
+
+def test_pm_cannot_delegate_while_answering_a_question(tmp_path):
+    rt, team = make([delegate(("dev-1", "x")), call(ASK_PM, {"question": "?"}, call_id="q"),
+                     delegate(("dev-2", "y"), call_id="d2"), say("Just do x."), say("did x"), say("done")], tmp_path)
+    team.assign("go")
+
+    assert "You are answering a teammate's question" in last_message(rt, 3)
+    assert "dev-2" not in {c["agent_id"] for c in rt.chat_calls}
+
+
+def test_ask_pm_needs_a_question(tmp_path):
+    rt, team = make([call(ASK_PM, {}, call_id="q"), say("ok")], tmp_path)
+    team.direct_message("dev-1", "go")
+    assert last_message(rt, 1).startswith("[invalid_args] `ask_pm` needs")
+
+
+def test_questions_show_up_in_the_group(tmp_path):
+    seen = []
+    rt, team = make([call(ASK_PM, {"question": "Which port?"}, call_id="q"), say("Use 8080."), say("ok")],
+                    tmp_path, on_message=lambda who, text: seen.append((who, text)))
+    team.direct_message("dev-1", "start the server")
+    assert seen == [("dev-1", "@pm Which port?"), ("pm", "Use 8080.")]
+
+
+# --- failures ----------------------------------------------------------------------------
+
+
+def test_failed_subtask_is_retried_once_with_the_failure(tmp_path):
+    rt, team = make([delegate(("dev-1", "a")), RuntimeError("api down"), say("done on retry"), say("all good")],
+                    tmp_path)
+    assert team.assign("go").ok
+    assert "A previous attempt failed (llm_error)" in last_message(rt, 2)
+    assert task_events(rt)[0] == ("subtask", "t-1.1", "dev-1", True, None)
+
+
+def test_subtask_that_keeps_failing_is_reported_to_the_delegator(tmp_path):
+    rt, team = make([delegate(("dev-1", "a")), RuntimeError("x"), RuntimeError("y"), say("I will tell the human")],
+                    tmp_path)
+    assert team.assign("go").ok
+    assert last_message(rt, 3).startswith("[runtime_error] dev-1 could not finish sub-task t-1.1 (llm_error)")
+    assert task_events(rt) == [("subtask", "t-1.1", "dev-1", False, "llm_error"), ("goal", "t-1", "pm", True, None)]
+
+
+def test_crash_costs_one_task_not_the_session(tmp_path):
+    rt, team = make([delegate(("dev-1", "a")), say("dev-1 crashed, reporting")], tmp_path)
+
+    def boom(*args, **kwargs):
+        raise KeyError("bug in A")
+
+    team.members["dev-1"].agent.run = boom
+    assert team.assign("go").ok
+    assert task_events(rt)[0] == ("subtask", "t-1.1", "dev-1", False, "crash")
+    assert "Crashed: KeyError" in last_message(rt, 1)
+    assert team._busy == set()  # the crashed developer is free again
+
+
+# --- humans ------------------------------------------------------------------------------
+
+
+def test_approval_is_asked_from_inside_a_delegation(tmp_path):
+    asked = []
+    rt, team = make([delegate(("qa", "push it")), call("git_push", call_id="p"), say("pushed"), say("done")],
+                    tmp_path, human=lambda aid, req: asked.append((aid, req.tool)) or {"approved": True})
+    team.assign("ship it")
+
+    assert asked == [("qa", "git_push")]
+    assert rt.tool_calls == [("git_push", {}, True)]
+
+
+def test_unattended_runs_decline_critical_actions(tmp_path):
+    rt, team = make([call("git_push", call_id="p"), say("ok")], tmp_path)
+    team.direct_message("qa", "push")
+    assert rt.tool_calls == []
+    assert "declined" in last_message(rt, 1) and "Unattended run" in last_message(rt, 1)
+
+
+def test_unattended_runs_answer_the_pm_with_no_human(tmp_path):
+    rt, team = make([call(ASK_HUMAN, {"question": "Which branch?"}, call_id="q"), say("ok")], tmp_path)
+    team.direct_message("pm", "push")
+    assert last_message(rt, 1) == NO_HUMAN
+
+
+def test_broken_human_handler_counts_as_no(tmp_path):
+    def broken(aid, req):
+        raise RuntimeError("terminal closed")
+
+    rt, team = make([call("git_push", call_id="p"), say("ok")], tmp_path, human=broken)
+    assert team.direct_message("qa", "push").ok
+    assert rt.tool_calls == []
+
+
+# --- chats -------------------------------------------------------------------------------
+
+
+def test_group_message_goes_to_the_mentioned_agent_or_the_lead(tmp_path):
+    rt, team = make([say("dev here"), say("pm here")], tmp_path)
+    team.group_message("@dev-1 status?")
+    team.group_message("what next?")
+
+    assert [c["agent_id"] for c in rt.chat_calls] == ["dev-1", "pm"]
+    assert team.group == [("human", "@dev-1 status?"), ("dev-1", "dev here"),
+                          ("human", "what next?"), ("pm", "pm here")]
+
+
+def test_group_transcript_is_given_as_context(tmp_path):
+    rt, team = make([say("hello"), say("dev-1 said hello")], tmp_path)
+    team.group_message("@dev-1 hi")
+    team.group_message("what did the developer say?")
+
+    prompt = last_message(rt, 1)
+    assert "Group chat so far:\nhuman: @dev-1 hi\ndev-1: hello" in prompt
+    assert prompt.endswith("New message in the group chat from the human:\nwhat did the developer say?")
+
+
+def test_delegation_traffic_shows_up_in_the_group(tmp_path):
+    seen = []
+    rt, team = make([delegate(("dev-1", "write fib.py")), say("fib.py written"), say("All done.")],
+                    tmp_path, on_message=lambda who, text: seen.append((who, text)))
+    team.group_message("build fib")
+
+    assert seen == [("human", "build fib"), ("pm", "@dev-1 write fib.py"),
+                    ("dev-1", "fib.py written"), ("pm", "All done.")]
+
+
+def test_direct_messages_keep_the_agents_history(tmp_path):
+    rt, team = make([say("Noted: blue."), say("You said blue.")], tmp_path)
+    team.direct_message("dev-1", "my favourite colour is blue")
+    team.direct_message("dev-1", "what is my favourite colour?")
+
+    assert [m["role"] for m in rt.chat_calls[1]["messages"]] == ["system", "user", "assistant", "user"]
+    assert team.group == []  # private stays private
+    with pytest.raises(ValueError, match="no agent"):
+        team.direct_message("nobody", "hi")
+
+
+def test_agent_remembers_delegated_work_in_private_chat(tmp_path):
+    rt, team = make([delegate(("dev-1", "write fib.py")), say("fib.py written"), say("done"),
+                     say("I wrote fib.py")], tmp_path)
+    team.assign("build fib")
+    team.direct_message("dev-1", "what did you just do?")
+
+    assert "Task from pm:\nwrite fib.py" in [m["content"] for m in rt.chat_calls[3]["messages"]]
+
+
+def test_qa_is_told_about_every_file_in_its_inbox(tmp_path):
+    rt, team = make([delegate(("qa", "put it together")), say("all tests pass"), say("done")], tmp_path)
+    qa_inbox = rt.create_sandbox("qa").workspace_dir / "inbox"
+    for path in ("dev-1/add.py", "dev-2/mul.py"):
+        (qa_inbox / path).parent.mkdir(parents=True, exist_ok=True)
+        (qa_inbox / path).write_text("code")
+    report = rt.create_sandbox("pm").workspace_dir / "inbox" / "qa" / "report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("report")
+    team.assign("go")
+
+    assert last_message(rt, 1).endswith("Files in your inbox: inbox/dev-1/add.py, inbox/dev-2/mul.py")
+    assert last_message(rt, 2).endswith("Files shared back with you: inbox/qa/report.md")
+
+
+# --- setup and helpers -------------------------------------------------------------------
+
+
+def test_spec_overrides_apply_to_every_agent(tmp_path):
+    _, team = make([], tmp_path, spec_overrides={"temperature": 0.2, "deadline_s": 300})
+    assert {m.agent.spec.temperature for m in team.members.values()} == {0.2}
+    assert {m.agent.spec.deadline_s for m in team.members.values()} == {300}
+
+
+def test_bad_team_setup_fails_fast(tmp_path):
+    with pytest.raises(ValueError, match="lead"):
+        make([], tmp_path, lead="boss")
+    with pytest.raises(ValueError, match="dots"):
+        make([], tmp_path, id_prefix="t.1")
+    with pytest.raises(ValueError, match="at least one developer"):
+        software_team(devs=0)
+
+
+def test_recent_history_never_starts_with_an_orphaned_tool_reply():
+    history = [{"role": "user", "content": "1"}, {"role": "assistant", "content": "", "tool_calls": []},
+               {"role": "tool", "tool_call_id": "a", "content": "x"}, {"role": "assistant", "content": "a"},
+               {"role": "user", "content": "2"}, {"role": "assistant", "content": "b"}]
+    assert _recent(history, 3) == history[4:]
+    assert _recent(history, 10) == history
+    assert _recent(history[:4], 2) == []
+
+
+def test_cli_commands(tmp_path, capsys):
+    rt, team = make([say("private reply"), say("group reply")], tmp_path)
+    assert handle(team, "/agents")
+    assert handle(team, "/dm dev-1 hello")
+    assert handle(team, "/dm nobody hi")
+    assert handle(team, "/nope")
+    assert handle(team, "hello team")
+    assert handle(team, "/quit") is False
+
+    out = capsys.readouterr().out
+    assert "pm (lead)" in out
+    assert "dev-1 (private)> private reply" in out
+    assert "usage: /dm" in out and "unknown command /nope" in out
+    assert [c["agent_id"] for c in rt.chat_calls] == ["dev-1", "pm"]

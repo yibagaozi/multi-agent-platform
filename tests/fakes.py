@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
 from orchestrator.contracts import LLMResponse, ToolResult
 
 CRITICAL = {"delete_file", "git_push"}
+ALL_TOOLS = ("web_search", "web_fetch", "read_file", "write_file", "update_file", "delete_file",
+             "list_dir", "run_python", "run_tests", "git_commit", "git_push", "share_file")
 
 
 def say(text: str) -> LLMResponse:
@@ -28,8 +34,13 @@ def fail(error_type: str, output: str = "boom") -> ToolResult:
 
 
 class FakeRuntime:
-    def __init__(self, responses, tools=("read_file", "write_file", "git_push"), results=None):
+    def __init__(self, responses, tools=("read_file", "write_file", "git_push"), results=None, root=None,
+                 scripts=None):
         self._responses = list(responses)  # LLMResponse, or an Exception to raise
+        # Per-agent replies, for runs where agents work in parallel and the order is not fixed.
+        self._scripts = {agent: list(replies) for agent, replies in (scripts or {}).items()}
+        self._root = Path(root) if root else None
+        self.events: list[dict] = []
         self._tools = [
             {
                 "type": "function",
@@ -46,8 +57,10 @@ class FakeRuntime:
         return self._tools
 
     def chat(self, messages, tools=None, agent_id=None, task_id=None, temperature=0.7):
-        self.chat_calls.append({"messages": list(messages), "tools": tools, "task_id": task_id})
-        nxt = self._responses.pop(0)
+        self.chat_calls.append({"messages": list(messages), "tools": tools, "task_id": task_id,
+                                "agent_id": agent_id})
+        queue = self._scripts.get(agent_id) or self._responses
+        nxt = queue.pop(0)
         if isinstance(nxt, Exception):
             raise nxt
         return nxt
@@ -58,6 +71,20 @@ class FakeRuntime:
             return fail("needs_approval", "")
         result = self._results.get(name, ok(f"{name} ok"))
         return result(args) if callable(result) else result
+
+    def create_sandbox(self, agent_id):
+        if self._root is None:
+            self._root = Path(tempfile.mkdtemp())
+        workspace = self._root / agent_id / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(agent_id=agent_id, workspace_dir=workspace, memory_dir=self._root / agent_id / "memory")
+
+    def log_event(self, kind, name, agent_id, task_id, start, ok=True, error_type=None,
+                  args="", output="", tokens=None):
+        event = {"kind": kind, "name": name, "agent_id": agent_id, "task_id": task_id, "start": start,
+                 "ok": ok, "error_type": error_type, "args": args, "output": output, "tokens": tokens}
+        self.events.append(event)
+        return event
 
 
 class FakeClock:
