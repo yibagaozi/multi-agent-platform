@@ -1,6 +1,10 @@
 """Tests for the runtime module. Network calls are replaced with fakes."""
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +14,7 @@ from runtime import config, llm
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "SANDBOX_MODE", "local")
     monkeypatch.setattr(config, "SANDBOX_ROOT", tmp_path / "sandboxes")
     monkeypatch.setattr(config, "EVENT_LOG", tmp_path / "events.jsonl")
 
@@ -68,6 +73,25 @@ def test_share_file():
     assert run("share_file", path="report.md", to_agent="bob").ok
     assert (bob.workspace_dir / "inbox/alice/report.md").read_text() == "done"
     assert run("share_file", path="report.md", to_agent="nobody").error_type == "not_found"
+    assert run("share_file", path="report.md", to_agent="../outside").error_type == "invalid_args"
+
+
+def test_share_folder_keeps_its_structure_and_stays_out_of_commits():
+    bob = runtime.create_sandbox("bob")
+    run("write_file", path="pkg/a.py", content="a")
+    run("write_file", path="pkg/sub/b.py", content="b")
+    assert run("share_file", path="pkg", to_agent="bob").ok
+    assert run("share_file", path="pkg/sub/b.py", to_agent="bob").ok
+    inbox = bob.workspace_dir / "inbox/alice"
+    assert (inbox / "pkg/a.py").read_text() == "a" and (inbox / "pkg/sub/b.py").read_text() == "b"
+    assert not (inbox / ".git").exists()
+    assert "No changes" in runtime.execute_tool("bob", "t-1", "git_submit", {"message": "x"}).output
+
+
+def test_agent_ids_cannot_leave_the_sandbox_root():
+    with pytest.raises(ValueError):
+        runtime.create_sandbox("../escaped")
+    assert runtime.execute_tool("../escaped", "t-1", "list_dir", {}).error_type == "invalid_args"
 
 
 def test_reset_keeps_memory():
@@ -93,27 +117,81 @@ def test_events_are_logged_and_published():
 
 def test_tool_schemas():
     tools = {t["function"]["name"]: t for t in runtime.list_tools()}
-    assert len(tools) == 12
+    assert len(tools) == 16
     assert [name for name, t in tools.items() if t["critical"]] == ["delete_file", "git_push"]
     params = tools["run_python"]["function"]["parameters"]
     assert params["required"] == []
     assert params["properties"]["args"]["type"] == "array"
 
 
-def test_chat_parses_tool_calls(monkeypatch):
-    call = {"id": "c1", "type": "function",
-            "function": {"name": "read_file", "arguments": '{"path": "a.md"}'}}
-    reply = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [call]}}],
-             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+STREAM = [
+    {"choices": [{"delta": {"role": "assistant", "content": "Let me read it."}}]},
+    {"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": '{"path": '}}]}}]},
+    {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"a.md"}'}}]}}]},
+    {"choices": [{"delta": {"tool_calls": [
+        {"index": 1, "id": "c2", "function": {"name": "list_dir", "arguments": "{}"}}]}}]},
+    {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+]
 
+
+def fake_stream(monkeypatch, chunks):
+    """Make the chat session answer with the given chunks and record what was sent."""
     class FakeResponse:
         def raise_for_status(self): pass
-        def json(self): return reply
+        def iter_lines(self, decode_unicode): return [f"data: {json.dumps(c)}" for c in chunks] + ["data: [DONE]"]
 
     sent = {}
     monkeypatch.setattr(llm._session, "post", lambda url, **kw: sent.update(kw) or FakeResponse())
+    return sent
+
+
+def test_chat_rebuilds_streamed_tool_calls(monkeypatch):
+    sent = fake_stream(monkeypatch, STREAM)
     response = runtime.chat([{"role": "user", "content": "hi"}], tools=runtime.list_tools())
 
-    assert response.tool_calls == [{"id": "c1", "name": "read_file", "args": {"path": "a.md"}}]
+    assert response.content == "Let me read it."
+    assert response.tool_calls == [{"id": "c1", "name": "read_file", "args": {"path": "a.md"}},
+                                   {"id": "c2", "name": "list_dir", "args": {}}]
+    assert response.message["tool_calls"][0]["function"]["arguments"] == '{"path": "a.md"}'
     assert response.usage == {"prompt_tokens": 10, "completion_tokens": 5}
+    assert sent["json"]["stream"] and sent["json"]["max_tokens"] == config.LLM_MAX_TOKENS
     assert all("critical" not in t for t in sent["json"]["tools"])
+
+
+def test_malformed_arguments_come_back_as_the_raw_string(monkeypatch):
+    chunks = json.loads(json.dumps(STREAM))
+    chunks[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = '"a.md'
+    fake_stream(monkeypatch, chunks)
+    broken = runtime.chat([{"role": "user", "content": "hi"}]).tool_calls[0]
+    assert broken["args"] == '{"path": "a.md'
+    assert runtime.execute_tool("alice", "t-1", broken["name"], broken["args"]).error_type == "invalid_args"
+
+
+def test_failing_subscriber_does_not_break_the_call():
+    runtime.subscribe(lambda event: 1 / 0)
+    try:
+        assert run("list_dir").ok
+    finally:
+        runtime.events._subscribers.pop()
+
+
+def test_long_output_keeps_both_ends():
+    output = run("run_python", code="print('head' + 'x' * 20000 + 'tail')").output
+    assert output.startswith("head") and output.rstrip().endswith("tail")
+    assert "characters omitted" in output and len(output) < config.OUTPUT_LIMIT + 100
+
+
+@pytest.mark.parametrize("env, url, key, model", [
+    ({"HKGAI_URL": "https://api1.hkgai.net/", "HKGAI_KEY": "k1", "HKGAI_MODEL_NAME": "m1"},
+     "https://api1.hkgai.net/v1", "k1", "m1"),
+    ({"LLM_BASE_URL": "https://api.deepseek.com", "LLM_API_KEY": "k2", "HKGAI_KEY": "k1"},
+     "https://api.deepseek.com/v1", "k2", "t2_hkgai-v3_fp8_1m_e7"),
+])
+def test_config_reads_both_variable_names(env, url, key, model):
+    names = ["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "HKGAI_URL", "HKGAI_KEY", "HKGAI_MODEL_NAME"]
+    clean = {k: v for k, v in os.environ.items() if k not in names} | env
+    code = "from runtime import config; print(config.LLM_BASE_URL, config.LLM_API_KEY, config.LLM_MODEL)"
+    project = Path(__file__).parents[2]
+    done = subprocess.run([sys.executable, "-c", code], cwd=project, env=clean, capture_output=True, text=True, check=True)
+    assert done.stdout.split() == [url, key, model]

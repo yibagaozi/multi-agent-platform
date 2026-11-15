@@ -1,6 +1,7 @@
 """Append-only event log shared by all modules."""
 
 import json
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -39,5 +40,9 @@ def log_event(kind, name, agent_id, task_id, start, ok=True,
         with config.EVENT_LOG.open("a", encoding="utf-8") as log:
             log.write(json.dumps(event, ensure_ascii=False) + "\n")
     for callback in _subscribers:
-        callback(event)
+        # A failing subscriber must not break the call that was logged.
+        try:
+            callback(event)
+        except Exception as error:
+            print(f"Event subscriber failed: {error!r}", file=sys.stderr)
     return event

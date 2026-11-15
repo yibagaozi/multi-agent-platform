@@ -2,7 +2,7 @@
 
 import shutil
 
-from .. import config
+from .. import sandbox
 from ..executor import Context, tool
 from ..schema import ToolError
 
@@ -41,17 +41,23 @@ def delete_file(ctx: Context, path: str) -> str:
 @tool
 def list_dir(ctx: Context, path: str = ".") -> str:
     """List a directory. Folder names end with a slash."""
-    entries = sorted(ctx.path(path).iterdir())
+    entries = sorted(entry for entry in ctx.path(path).iterdir() if entry.name != ".git")
     return "\n".join(entry.name + "/" * entry.is_dir() for entry in entries)
 
 
 @tool
 def share_file(ctx: Context, path: str, to_agent: str) -> str:
-    """Copy a file into the inbox folder of another agent."""
-    workspace = config.SANDBOX_ROOT / to_agent / "workspace"
+    """Copy a file or folder into the inbox of another agent, keeping its folder structure."""
+    workspace = sandbox.root(to_agent) / "workspace"
     if not workspace.is_dir():
         raise FileNotFoundError(f"Unknown agent: {to_agent}")
-    inbox = workspace / "inbox" / ctx.agent_id
-    inbox.mkdir(parents=True, exist_ok=True)
-    shutil.copy(ctx.path(path), inbox)
+    source = ctx.path(path)
+    target = workspace / "inbox" / ctx.agent_id / source.relative_to(ctx.workspace)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        # Links are copied as links, so a link to a file outside the workspace carries no content.
+        shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(".git"))
+    else:
+        shutil.copy(source, target)
     return f"Shared {path} with {to_agent}"
