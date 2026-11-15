@@ -1,6 +1,7 @@
 """Tool registry and the single entry point that runs tools."""
 
 import inspect
+import os
 import subprocess
 import time
 from dataclasses import dataclass
@@ -11,9 +12,8 @@ from typing import Callable
 import requests
 from ddgs.exceptions import DDGSException
 
-from . import config
+from . import config, sandbox
 from .events import log_event
-from .sandbox import create_sandbox
 from .schema import ToolError, ToolResult
 
 TOOLS: dict[str, Callable] = {}
@@ -50,9 +50,29 @@ class Context:
             raise ToolError("permission_denied", f"Path is outside the workspace: {relative}")
         return target
 
+    def relative(self, path: str) -> str:
+        """A checked path relative to the workspace, so it holds inside the container too."""
+        return str(self.path(path).relative_to(self.workspace))
+
+    @property
+    def python(self) -> str:
+        return sandbox.python()
+
     def run(self, *command: str) -> str:
-        """Run a command in the workspace and return its combined output."""
-        done = subprocess.run(command, cwd=self.workspace, capture_output=True,
+        """Run a command in the agent's sandbox and return its combined output."""
+        try:
+            return self._run(sandbox.command(self.agent_id, command))
+        except subprocess.TimeoutExpired:
+            sandbox.stop_processes(self.agent_id)
+            raise
+
+    def run_host(self, *command: str) -> str:
+        """Run a command on the host, for steps that need the network."""
+        return self._run(list(command))
+
+    def _run(self, command: list[str]) -> str:
+        env = {key: value for key, value in os.environ.items() if key not in sandbox.SECRETS}
+        done = subprocess.run(command, cwd=self.workspace, env=env, capture_output=True,
                               text=True, timeout=self.timeout_s)
         output = done.stdout + done.stderr
         if done.returncode:
@@ -83,7 +103,15 @@ def execute_tool(agent_id: str, task_id: str, name: str, args: dict,
     except Exception as exc:
         output, error = str(exc), _error_type(exc)
     event = log_event("tool", name, agent_id, task_id, start, error is None, error, args, output)
-    return ToolResult(error is None, output[:config.OUTPUT_LIMIT], error, event["duration_ms"])
+    return ToolResult(error is None, _clip(output), error, event["duration_ms"])
+
+
+def _clip(text: str) -> str:
+    """Keep the head and tail of long output, since errors tend to sit at the end."""
+    half = config.OUTPUT_LIMIT // 2
+    if len(text) <= 2 * half:
+        return text
+    return f"{text[:half]}\n[{len(text) - 2 * half} characters omitted]\n{text[-half:]}"
 
 
 def _call(agent_id: str, name: str, args: dict, timeout_s: int, approved: bool) -> str:
@@ -92,7 +120,7 @@ def _call(agent_id: str, name: str, args: dict, timeout_s: int, approved: bool) 
         raise ToolError("invalid_args", f"Unknown tool: {name}")
     if fn.critical and not approved:
         raise ToolError("needs_approval", f"{name} needs human approval")
-    workspace = create_sandbox(agent_id).workspace_dir
+    workspace = sandbox.create_sandbox(agent_id).workspace_dir
     return fn(Context(agent_id, workspace, timeout_s), **args)
 
 

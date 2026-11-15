@@ -1,20 +1,31 @@
 """Settings read from environment variables."""
- 
+
 import os
 from pathlib import Path
- 
+
+
+def _env(*names: str, default: str = "") -> str:
+    """The first of the named variables that is set. Course machines use the HKGAI names."""
+    return next((os.environ[name] for name in names if os.environ.get(name)), default)
+
+
 SANDBOX_ROOT = Path(os.getenv("SANDBOX_ROOT", "sandboxes")).resolve()
-SKILL_ROOT = Path(os.getenv("SKILL_ROOT", "skills")).resolve()
 EVENT_LOG = Path(os.getenv("EVENT_LOG", "logs/events.jsonl")).resolve()
- 
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api1.hkgai.net/v1")
-LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-LLM_MODEL = os.getenv("LLM_MODEL", "t2_hkgai-v3_fp8_1m_e7")
-LLM_TIMEOUT_S = 120
- 
+
+# docker runs each agent's commands in its own container. local runs them as plain processes.
+SANDBOX_MODE = os.getenv("SANDBOX_MODE", "docker")
+SANDBOX_IMAGE = os.getenv("SANDBOX_IMAGE", "multi-agent-sandbox")
+
+LLM_API_KEY = _env("LLM_API_KEY", "HKGAI_KEY")
+_BASE_URL = _env("LLM_BASE_URL", "HKGAI_URL", default="https://api1.hkgai.net/v1").rstrip("/")
+# The chat endpoint lives under /v1, which the course's HKGAI_URL leaves out.
+LLM_BASE_URL = _BASE_URL if _BASE_URL.endswith("/v1") else _BASE_URL + "/v1"
+LLM_MODEL = _env("LLM_MODEL", "HKGAI_MODEL_NAME", default="t2_hkgai-v3_fp8_1m_e7")
+# Longest wait for the reply to start, and for each next chunk of it.
+LLM_TIMEOUT_S = int(os.getenv("LLM_TIMEOUT_S", "60"))
+# Cap on generated tokens per reply, so a reply that never stops still ends in time.
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "8192"))
+
 # Character limits for tool output and log summaries.
 OUTPUT_LIMIT = 8000
 SUMMARY_LIMIT = 500
-
-# Cap on generated tokens per reply, so a reply that never stops still ends in time.
-LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "8192"))

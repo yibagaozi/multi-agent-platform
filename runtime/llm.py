@@ -1,4 +1,4 @@
-"""Chat client for OpenAI-compatible endpoints such as DeepSeek."""
+"""Chat client for OpenAI-compatible endpoints such as HKGAI and DeepSeek."""
 
 import json
 import time
@@ -12,8 +12,10 @@ from . import config
 from .events import log_event
 from .schema import LLMResponse
 
-# Retry rate limits and transient server errors with backoff.
-_retry = Retry(total=3, backoff_factor=2, allowed_methods=["POST"],
+# Retry rate limits, transient server errors and failed connections with backoff. A request
+# that stalls or is dropped before any reply gets one more try. Nothing is retried once the
+# reply has started, so no output is ever duplicated.
+_retry = Retry(total=3, read=1, backoff_factor=2, allowed_methods=["POST"],
                status_forcelist=[429, 500, 502, 503])
 _session = requests.Session()
 _session.mount("https://", HTTPAdapter(max_retries=_retry))
@@ -23,7 +25,10 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
          agent_id: str | None = None, task_id: str | None = None,
          temperature: float = 0.7) -> LLMResponse:
     """Send one chat request. Raises if the API stays unreachable."""
-    body = {"model": config.LLM_MODEL, "messages": messages, "temperature": temperature, "max_tokens": config.LLM_MAX_TOKENS}
+    # Streaming keeps a long reply alive, since the timeout only applies between chunks.
+    body = {"model": config.LLM_MODEL, "messages": messages, "temperature": temperature,
+            "max_tokens": config.LLM_MAX_TOKENS, "stream": True,
+            "stream_options": {"include_usage": True}}
     if tools:
         # Send only the standard fields and leave out the critical flag.
         body["tools"] = [{"type": "function", "function": t["function"]} for t in tools]
@@ -31,22 +36,61 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
     log = partial(log_event, "llm", config.LLM_MODEL, agent_id, task_id, time.time())
     try:
         response = _session.post(
-            f"{config.LLM_BASE_URL}/chat/completions", json=body,
+            f"{config.LLM_BASE_URL}/chat/completions", json=body, stream=True,
             headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
             timeout=config.LLM_TIMEOUT_S,
         )
         response.raise_for_status()
+        message, usage = _collect(response)
     except requests.RequestException as exc:
         log(ok=False, error_type="network_error", output=exc)
         raise
 
-    data = response.json()
-    message = data["choices"][0]["message"]
-    usage = {key: data["usage"][key] for key in ("prompt_tokens", "completion_tokens")}
+    usage = {key: usage.get(key, 0) for key in ("prompt_tokens", "completion_tokens")}
     calls = [
         {"id": call["id"], "name": call["function"]["name"],
-         "args": json.loads(call["function"]["arguments"])}
-        for call in message.get("tool_calls") or []
+         "args": _arguments(call["function"]["arguments"])}
+        for call in message.get("tool_calls", [])
     ]
     event = log(output=message.get("content") or calls, tokens=usage)
     return LLMResponse(message, message.get("content"), calls, usage, event["duration_ms"])
+
+
+def _collect(response: requests.Response) -> tuple[dict, dict]:
+    """Rebuild one assistant message and its token usage from a streamed reply."""
+    content, calls, usage, thinking = "", {}, {}, {}
+    # The stream declares no charset, and requests would then decode it as Latin-1.
+    response.encoding = "utf-8"
+    for line in response.iter_lines(decode_unicode=True):
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        chunk = json.loads(line[6:])
+        usage = chunk.get("usage") or usage
+        # The last chunk carries only the usage and has no choices.
+        for choice in chunk.get("choices", []):
+            delta = choice["delta"]
+            content += delta.get("content") or ""
+            # Keep the model's reasoning as the server named it, like a non-streamed reply would.
+            for key in ("reasoning_content", "reasoning"):
+                if delta.get(key):
+                    thinking[key] = thinking.get(key, "") + delta[key]
+            for part in delta.get("tool_calls") or []:
+                # Each call arrives in pieces that share an index.
+                call = calls.setdefault(part["index"], {
+                    "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                function = part.get("function", {})
+                call["id"] = part.get("id") or call["id"]
+                call["function"]["name"] = function.get("name") or call["function"]["name"]
+                call["function"]["arguments"] += function.get("arguments") or ""
+    message = {"role": "assistant", "content": content or None, **thinking}
+    if calls:
+        message["tool_calls"] = list(calls.values())
+    return message, usage
+
+
+def _arguments(raw: str):
+    # Arguments that are not valid JSON stay a raw string, which module A sends back to the model.
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
