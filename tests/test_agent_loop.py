@@ -123,6 +123,67 @@ def test_deadline_checked_between_steps():
     assert res.duration_ms == 100_000
 
 
+def hand_off(clock, seconds, crashes=False, **kw):
+    """An orchestrator tool that takes `seconds`, the way `delegate` does while a teammate works."""
+
+    def handler(ctx, args):
+        clock.t += seconds
+        if crashes:
+            raise RuntimeError("worker thread died")
+        return ok("teammate done")
+
+    schema = {"type": "function", "function": {"name": "hand_off", "parameters": {"type": "object"}}}
+    return InternalTool(schema, handler, **kw)
+
+
+def test_time_waiting_on_a_teammate_is_not_the_agents_own():
+    clock = FakeClock()
+
+    def slow(args):
+        clock.t += 100
+        return ok()
+
+    rt = FakeRuntime([call("read_file", {"path": "a"}), call("hand_off"), say("report")],
+                     results={"read_file": slow})
+    tool = hand_off(clock, 400, waits_on_others=True)
+    res = make(rt, deadline_s=300, clock=clock, internal_tools=[tool]).run("t-1", "go")
+
+    assert res.ok and res.stop_reason == "final_answer"
+    assert res.duration_ms == 100_000  # its own 100 s, not the 400 s the teammate took
+
+
+def test_a_wait_that_ends_in_a_crash_is_still_not_the_agents_own_time():
+    clock = FakeClock()
+    rt = FakeRuntime([call("hand_off"), say("did it myself")])
+    tool = hand_off(clock, 400, crashes=True, waits_on_others=True)
+    res = make(rt, deadline_s=300, clock=clock, internal_tools=[tool]).run("t-1", "go")
+
+    assert rt.chat_calls[1]["messages"][-1]["content"].startswith("[internal_error]")
+    assert res.ok and res.duration_ms == 0
+
+
+def test_waits_stay_excluded_across_a_pause_for_the_human():
+    clock = FakeClock()
+    rt = FakeRuntime([batch(call("hand_off", call_id="w"), call(ASK_HUMAN, {"question": "?"}, call_id="q")),
+                      say("done")])
+    agent = make(rt, deadline_s=300, clock=clock, internal_tools=[hand_off(clock, 400, waits_on_others=True)])
+    paused = agent.run("t-1", "go")
+    clock.t += 1000  # the human takes a while
+    done = agent.resume(paused.suspension, answer="x")
+
+    assert paused.duration_ms == 0 and paused.suspension.state.active_ms == 0
+    assert done.ok and done.duration_ms == 0
+
+
+def test_time_inside_an_ordinary_orchestrator_tool_still_counts():
+    clock = FakeClock()
+    rt = FakeRuntime([call("hand_off"), say("never reached")])
+    res = make(rt, deadline_s=300, clock=clock, internal_tools=[hand_off(clock, 400)]).run("t-1", "go")
+
+    assert res.stop_reason == "deadline"
+    assert res.duration_ms == 400_000
+
+
 def test_non_dict_args_rejected_before_runtime():
     rt = FakeRuntime([call("read_file", "{not json"), say("ok")])
     make(rt).run("t-1", "go")

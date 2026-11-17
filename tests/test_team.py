@@ -258,6 +258,27 @@ def test_waiting_in_line_has_a_time_limit(tmp_path):
     assert "dev-1 could not finish sub-task t-1.2.1 (queue_timeout)" in calls_by(rt, "qa")[2]["messages"][-1]["content"]
 
 
+def test_waiting_on_teammates_does_not_use_up_your_own_deadline(tmp_path):
+    def slow_human(agent_id, request):
+        time.sleep(0.3)  # longer than anyone's deadline
+        return {"answer": "Postgres"}
+
+    scripts = {
+        "pm": [delegate(("dev-1", "build the db layer")),
+               call(ASK_HUMAN, {"question": "Which database?"}, call_id="h"), say("Use Postgres."), say("all done")],
+        "dev-1": [call(ASK_PM, {"question": "SQLite or Postgres?"}, call_id="q"), say("built on Postgres")],
+    }
+    rt, team = make([], tmp_path, scripts=scripts, human=slow_human, spec_overrides={"deadline_s": 0.2})
+    res = team.assign("build it")
+
+    # dev-1 waited on the PM in ask_pm and carried on; a deadline would have restarted its task.
+    assert calls_by(rt, "dev-1")[1]["messages"][-1]["content"] == "Use Postgres."
+    # The PM waited on dev-1 in delegate and still wrote its report.
+    assert res.ok and res.output == "all done"
+    assert res.duration_ms < 200
+    assert task_events(rt) == [("subtask", "t-1.1", "dev-1", True, None), ("goal", "t-1", "pm", True, None)]
+
+
 def test_reaches_follows_wait_edges():
     waits = {"pm": {"dev-1", "qa"}, "dev-1": {"qa"}}
     assert _reaches(waits, "pm", "qa") and _reaches(waits, "dev-1", "qa")

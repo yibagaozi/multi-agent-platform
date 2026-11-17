@@ -12,7 +12,9 @@ a different teammate. Who may delegate to whom comes from the roles. A teammate 
 takes new work in arrival order once it is free (each agent has a FIFO line). The team keeps
 a wait-for graph — an edge X -> Y while X waits on Y — and refuses a delegation only when its
 edge would close a cycle, since that wait could never end. A wait in line is capped by
-`queue_timeout_s`; a sub-task's time counts from the moment it was delegated.
+`queue_timeout_s`; a sub-task's time counts from the moment it was delegated. An agent's own
+`deadline_s` clock stops while it waits on teammates in `delegate` or `ask_pm`; every task
+runs on the deadline of the agent doing it.
 
 Questions. Teammates without `can_ask_human` ask the lead with `ask_pm`. The lead answers
 in a side run on the asker's task id, without interrupting its own task, and asks the human
@@ -143,9 +145,10 @@ class Team:
         for agent_id, role in roster:
             runtime.create_sandbox(agent_id)
             targets = [(a, r) for a, r in roster if r.name in role.delegates_to and a != agent_id]
-            tools = [InternalTool(_delegate_schema(targets), self._delegate)] if targets else []
+            tools = ([InternalTool(_delegate_schema(targets), self._delegate, waits_on_others=True)]
+                     if targets else [])
             if agent_id != lead:
-                tools.append(InternalTool(ASK_PM_SCHEMA, self._ask_pm))
+                tools.append(InternalTool(ASK_PM_SCHEMA, self._ask_pm, waits_on_others=True))
             settings = {"tools": list(role.tools), "allow_ask_human": role.can_ask_human, **(spec_overrides or {})}
             agent = Agent(AgentSpec(agent_id, role.prompt, **settings), runtime, internal_tools=tools, memory=memory)
             self.members[agent_id] = Member(agent_id, role, agent, frozenset(a for a, _ in targets))

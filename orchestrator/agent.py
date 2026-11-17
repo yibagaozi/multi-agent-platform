@@ -73,7 +73,7 @@ class AgentSpec:
     tools: list[str] | None = None  # names of B's tools this agent may use; None = all
     temperature: float = 0.7
     max_steps: int = 20  # model calls per task, across resumes
-    deadline_s: float | None = None  # active-time budget per task; human wait excluded
+    deadline_s: float | None = None  # active-time budget per task; waits on humans and teammates excluded
     tool_timeout_s: int = 60
     max_repeat_errors: int = 3  # same failing call this many times in a row ends the run
     allow_ask_human: bool = True
@@ -92,6 +92,9 @@ class InternalTool:
 
     schema: dict  # OpenAI function-calling schema, same shape as list_tools() entries
     handler: Callable[[ToolContext, dict], ToolResult]
+    # True when the call blocks on other agents (delegate, ask_pm). That time is theirs, so
+    # it stays out of this agent's active time and never counts against its deadline.
+    waits_on_others: bool = False
 
 
 MemoryProvider = Callable[[str, str], str]  # (agent_id, task text) -> lessons to inject
@@ -124,7 +127,7 @@ class RunState:
     first_new: int  # index of this task's first message
     queued: list[dict] = field(default_factory=list)  # tool calls left to run before the next model call
     steps: int = 0
-    active_ms: int = 0  # time spent running; time waiting for a human is not counted
+    active_ms: int = 0  # time spent running; waiting for a human or a teammate is not counted
     usage: dict = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
     outcomes: list[ToolOutcome] = field(default_factory=list)
     last_text: str = ""
@@ -142,7 +145,7 @@ class RunResult:
     stop_reason: StopReason
     output: str  # final answer, the prompt for the human, or why the run stopped
     steps: int  # model calls made
-    duration_ms: int  # active time; time waiting for a human is not counted
+    duration_ms: int  # active time; waiting for a human or a teammate is not counted
     usage: dict
     # This task's messages from the user's message onward. Persist them as history once the
     # run has finished; while it is waiting for a human, continue with resume() instead.
@@ -241,7 +244,7 @@ class Agent:
         while True:
             while state.queued:
                 call = state.queued.pop(0)
-                outcome = self._dispatch(state.task_id, call)
+                outcome = self._dispatch(state, call)
                 if isinstance(outcome, HumanRequest):
                     return self._suspend(state, outcome, start)
                 self._record(state, call.get("id", ""), call.get("name", ""), call.get("args"), outcome)
@@ -323,7 +326,8 @@ class Agent:
 
     # --- tool dispatch -------------------------------------------------------------------
 
-    def _dispatch(self, task_id: str, call: dict) -> ToolResult | HumanRequest:
+    def _dispatch(self, state: RunState, call: dict) -> ToolResult | HumanRequest:
+        task_id = state.task_id
         name, args, call_id = call.get("name", ""), call.get("args"), call.get("id", "")
         if not isinstance(args, dict):
             return _error("invalid_args", f"Arguments for `{name}` must be a JSON object.")
@@ -335,7 +339,7 @@ class Agent:
             return HumanRequest("question", call_id, name, args, question.strip())
 
         if name in self._internal:
-            return self._run_internal(task_id, name, args)
+            return self._run_internal(state, name, args)
         if name not in self._b_tools:
             available = ", ".join(sorted(self._all_tools))
             return _error("invalid_args", f"Unknown tool `{name}`. Available: {available}")
@@ -363,12 +367,20 @@ class Agent:
             log.exception("execute_tool raised for %s", name)
             return _error("internal_error", f"Runtime raised while running `{name}`: {exc!r}")
 
-    def _run_internal(self, task_id: str, name: str, args: dict) -> ToolResult:
+    def _run_internal(self, state: RunState, name: str, args: dict) -> ToolResult:
+        tool = self._internal[name]
+        began = self._clock()
         try:
-            return self._internal[name].handler(ToolContext(self.spec.agent_id, task_id), args)
+            return tool.handler(ToolContext(self.spec.agent_id, state.task_id), args)
         except Exception as exc:
             log.exception("internal tool %s failed", name)
             return _error("internal_error", f"Orchestrator tool `{name}` failed: {exc!r}")
+        finally:
+            if tool.waits_on_others:
+                # _finish and _past_deadline add the whole stretch since `start`, this wait
+                # included, so taking it off here leaves only the agent's own time. A call
+                # that crashed after waiting still waited.
+                state.active_ms -= int((self._clock() - began) * 1000)
 
     # --- setup ---------------------------------------------------------------------------
 
