@@ -484,6 +484,64 @@ def test_qa_is_told_about_every_file_in_its_inbox(tmp_path):
     assert last_message(rt, 2).endswith("Files shared back with you: inbox/qa/report.md")
 
 
+# --- sessions ----------------------------------------------------------------------------
+
+
+def test_new_session_starts_every_agent_with_no_history(tmp_path):
+    rt, team = make([delegate(("dev-1", "write fib.py")), say("fib.py written"), say("All done."),
+                     delegate(("dev-1", "write a poem"), call_id="d2"), say("poem written"), say("Done again.")],
+                    tmp_path)
+    team.assign("Build fib")
+    team.new_session()
+    team.assign("Write a poem")
+
+    pm, dev = calls_by(rt, "pm")[2], calls_by(rt, "dev-1")[1]  # each one's first call of the second goal
+    assert [m["role"] for m in pm["messages"]] == ["system", "user"]
+    assert [m["role"] for m in dev["messages"]] == ["system", "user"]
+    assert pm["messages"][-1]["content"] == "Write a poem"
+    assert set(team._texts) == {"t-2", "t-2.1"}  # the first goal's briefs are gone too
+
+
+def test_new_session_is_refused_while_a_task_is_running(tmp_path):
+    ref, refused = {}, []
+
+    def mid_task(args):
+        try:
+            ref["team"].new_session()
+        except RuntimeError as exc:
+            refused.append(str(exc))
+        return ok("ran")
+
+    rt, team = make([call("run_python", {"code": "x"}, call_id="r1"), say("done")], tmp_path,
+                    results={"run_python": mid_task})
+    ref["team"] = team
+    res = team.direct_message("dev-1", "go")
+
+    assert refused == ["dev-1 still working; start a new session only between tasks"]
+    assert res.ok and team.members["dev-1"].history  # the running task was left alone
+    team.new_session()  # fine once it has finished
+    assert team.members["dev-1"].history == []
+
+
+def test_new_session_clears_the_group_chat(tmp_path):
+    rt, team = make([say("hello"), say("hi again")], tmp_path)
+    team.group_message("first topic")
+    team.new_session()
+    team.group_message("second topic")
+
+    assert "Group chat so far" not in last_message(rt, 1)
+    assert team.group == [("human", "second topic"), ("pm", "hi again")]
+
+
+def test_task_ids_keep_counting_across_sessions(tmp_path):
+    rt, team = make([say("a"), say("b")], tmp_path)
+    team.assign("one")
+    team.new_session()
+    team.assign("two")
+
+    assert [e[1] for e in task_events(rt)] == ["t-1", "t-2"]
+
+
 # --- setup and helpers -------------------------------------------------------------------
 
 

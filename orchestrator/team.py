@@ -22,6 +22,10 @@ only when it cannot decide. Approvals for critical tools still go straight to th
 
 Humans are reached through one callback, `human(agent_id, request)`, serialised so parallel
 agents ask one at a time. `auto_human()` answers unattended runs.
+
+Sessions. Agents remember their earlier tasks, which a chat needs and an evaluation must not
+have. `new_session()` forgets every conversation; the evaluator calls it before each test
+task, together with module B's `reset_all()`.
 """
 
 from __future__ import annotations
@@ -172,6 +176,27 @@ class Team:
         if agent_id not in self.members:
             raise ValueError(f"no agent {agent_id!r}; agents: {', '.join(self.members)}")
         return self._run_task(agent_id, self._new_goal_id(), text, kind="goal")
+
+    def new_session(self) -> None:
+        """Forget every conversation, so the next goal starts as if the team had just been built.
+
+        Batch evaluation calls this before each test task, together with module B's
+        `reset_all()`: a conversation is only true of the workspace it happened in, so the
+        two are cleared together. Task ids keep counting, so they stay unique in the event
+        log, and module C's memory is untouched.
+
+        Raises RuntimeError while a task is running: that task would write its messages
+        into the new session when it finished.
+        """
+        with self._lock:
+            if self._busy:
+                raise RuntimeError(f"{', '.join(sorted(self._busy))} still working; "
+                                   "start a new session only between tasks")
+            for member in self.members.values():
+                member.history = []
+            self.group = []
+            self._texts.clear()
+            self._children.clear()
 
     # --- running tasks --------------------------------------------------------------------
 
