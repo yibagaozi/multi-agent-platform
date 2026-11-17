@@ -566,7 +566,33 @@ def test_recent_history_never_starts_with_an_orphaned_tool_reply():
                {"role": "user", "content": "2"}, {"role": "assistant", "content": "b"}]
     assert _recent(history, 3) == history[4:]
     assert _recent(history, 10) == history
-    assert _recent(history[:4], 2) == []
+    assert _recent(history[:4], 2) == [history[0], history[3]]  # the brief and the final answer
+
+
+def test_recent_keeps_the_brief_and_last_steps_of_a_task_longer_than_the_limit():
+    def step(i):
+        return [{"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}"}]},
+                {"role": "tool", "tool_call_id": f"c{i}", "content": f"out {i}"}]
+
+    old = [{"role": "user", "content": "old task"}, {"role": "assistant", "content": "old answer"}]
+    brief, answer = {"role": "user", "content": "long task"}, {"role": "assistant", "content": "done"}
+    task = [brief, *(m for i in range(5) for m in step(i)), answer]  # 12 messages
+
+    assert _recent(old + task, 6) == [brief, *step(3), *step(4), answer]
+    assert _recent(old + task, 5) == [brief, *step(4), answer]  # a cut on a tool reply moves to the next assistant
+    assert _recent(old + task[:-1], 4) == [brief, *step(4)]  # a task that stopped without an answer
+
+
+def test_agent_still_remembers_a_task_longer_than_the_history_limit(tmp_path):
+    steps = [call("run_python", {"code": str(i)}, call_id=f"r{i}") for i in range(4)]
+    rt, team = make([*steps, say("built the parser"), say("it was the parser")], tmp_path, history_limit=4)
+    team.direct_message("dev-1", "build the parser")  # 10 messages, over the limit of 4
+    team.direct_message("dev-1", "what did you build?")
+
+    sent = rt.chat_calls[-1]["messages"]
+    assert sent[1] == {"role": "user", "content": "build the parser"}
+    assert sent[-2]["content"] == "built the parser"
+    assert len(team.members["dev-1"].history) <= 4
 
 
 def test_cli_commands(tmp_path, capsys):

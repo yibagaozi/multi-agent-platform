@@ -480,14 +480,26 @@ def _reaches(waits: dict[str, set[str]], start: str, goal: str) -> bool:
 
 
 def _recent(messages: list[dict], limit: int) -> list[dict]:
-    """Keep the last `limit` messages, starting at a user message so no tool reply is orphaned."""
+    """Keep the last `limit` messages without orphaning a tool reply.
+
+    The cut moves forward to a user message, which is where a task starts. When the newest
+    task alone is longer than the limit, its brief is kept with as many of its last steps as
+    fit, so the agent still knows what it was asked and how it ended.
+    """
     if len(messages) <= limit:
         return list(messages)
     tail = messages[-limit:]
     for i, message in enumerate(tail):
         if message.get("role") == "user":
             return tail[i:]
-    return []
+    brief = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+    if brief is None:
+        return []
+    steps = messages[len(messages) - limit + 1:]  # one slot goes to the brief
+    for i, message in enumerate(steps):
+        if message.get("role") == "assistant":  # its tool replies come after it, so none is orphaned
+            return [brief, *steps[i:]]
+    return [brief]
 
 
 def _clip(text: str, limit: int = 500) -> str:
