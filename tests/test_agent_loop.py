@@ -184,12 +184,23 @@ def test_time_inside_an_ordinary_orchestrator_tool_still_counts():
     assert res.duration_ms == 400_000
 
 
-def test_non_dict_args_rejected_before_runtime():
+def test_arguments_that_were_not_json_are_rejected_before_runtime():
+    # B hands back arguments it could not parse as the raw string.
     rt = FakeRuntime([call("read_file", "{not json"), say("ok")])
-    make(rt).run("t-1", "go")
+    assert make(rt).run("t-1", "go").ok
 
     assert rt.tool_calls == []
-    assert rt.chat_calls[1]["messages"][-2]["tool_calls"][0]["function"]["arguments"] == "{not json"
+    sent = rt.chat_calls[1]["messages"]
+    assert sent[-2]["tool_calls"][0]["function"]["arguments"] == "{}"  # the history stays valid JSON
+    assert sent[-1]["content"].startswith("[invalid_args] The arguments for `read_file` were not valid JSON")
+    assert "'{not json'" in sent[-1]["content"]
+
+
+def test_arguments_of_the_wrong_json_type_are_rejected_too():
+    rt = FakeRuntime([call("read_file", ["a.py"]), say("ok")])
+    make(rt).run("t-1", "go")
+    assert rt.tool_calls == []
+    assert "must be a JSON object" in rt.chat_calls[1]["messages"][-1]["content"]
 
 
 # --- tool set ----------------------------------------------------------------------------

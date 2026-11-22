@@ -332,6 +332,11 @@ class Agent:
     def _dispatch(self, state: RunState, call: dict) -> ToolResult | HumanRequest:
         task_id = state.task_id
         name, args, call_id = call.get("name", ""), call.get("args"), call.get("id", "")
+        if isinstance(args, str):  # B hands back arguments that were not valid JSON as the raw text
+            return _error("invalid_args",
+                          f"The arguments for `{name}` were not valid JSON, so it did not run: "
+                          f"{args[:300]!r}. Send the call again with a JSON object. If a long "
+                          "argument was cut off, write the file in smaller parts.")
         if not isinstance(args, dict):
             return _error("invalid_args", f"Arguments for `{name}` must be a JSON object.")
 
@@ -442,8 +447,11 @@ def _assistant_message(resp: LLMResponse) -> dict:
                 "type": "function",
                 "function": {
                     "name": c.get("name", ""),
-                    "arguments": c["args"] if isinstance(c.get("args"), str)
-                    else json.dumps(c.get("args") or {}, ensure_ascii=False),
+                    # Arguments that were not a JSON object go back as {}: some servers parse
+                    # the history's arguments and reject the whole request otherwise. The
+                    # tool reply quotes what the model actually sent.
+                    "arguments": json.dumps(c["args"] if isinstance(c.get("args"), dict) else {},
+                                            ensure_ascii=False),
                 },
             }
             for c in resp.tool_calls
