@@ -18,6 +18,7 @@ from .schema import LLMResponse
 _retry = Retry(total=3, read=1, backoff_factor=2, allowed_methods=["POST"],
                status_forcelist=[429, 500, 502, 503])
 _session = requests.Session()
+_session.trust_env = config.LLM_TRUST_ENV
 _session.mount("https://", HTTPAdapter(max_retries=_retry))
 
 
@@ -34,6 +35,7 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
         body["tools"] = [{"type": "function", "function": t["function"]} for t in tools]
 
     log = partial(log_event, "llm", config.LLM_MODEL, agent_id, task_id, time.time())
+    response = None
     try:
         response = _session.post(
             f"{config.LLM_BASE_URL}/chat/completions", json=body, stream=True,
@@ -45,6 +47,9 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
     except requests.RequestException as exc:
         log(ok=False, error_type="network_error", output=exc)
         raise
+    finally:
+        if response is not None:
+            response.close()
 
     usage = {key: usage.get(key, 0) for key in ("prompt_tokens", "completion_tokens")}
     calls = [
@@ -62,9 +67,12 @@ def _collect(response: requests.Response) -> tuple[dict, dict]:
     # The stream declares no charset, and requests would then decode it as Latin-1.
     response.encoding = "utf-8"
     for line in response.iter_lines(decode_unicode=True):
-        if not line.startswith("data: ") or line == "data: [DONE]":
+        if not line.startswith("data:"):
             continue
-        chunk = json.loads(line[6:])
+        payload = line[5:].lstrip()
+        if payload.strip() == "[DONE]":
+            break
+        chunk = json.loads(payload)
         usage = chunk.get("usage") or usage
         # The last chunk carries only the usage and has no choices.
         for choice in chunk.get("choices", []):

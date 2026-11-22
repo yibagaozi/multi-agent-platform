@@ -25,6 +25,9 @@ LLM_MODEL = _env("LLM_MODEL", "HKGAI_MODEL_NAME", default="t2_hkgai-v3_fp8_1m_e7
 LLM_TIMEOUT_S = int(os.getenv("LLM_TIMEOUT_S", "60"))
 # Cap on generated tokens per reply, so a reply that never stops still ends in time.
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "8192"))
+# Requests on Windows also discovers registry proxies. Disable only for the model
+# client when the course API is reachable directly but the local proxy is unstable.
+LLM_TRUST_ENV = os.getenv("LLM_TRUST_ENV", "true").lower() in {"1", "true", "yes", "on"}
 
 # Character limits for tool output and log summaries.
 OUTPUT_LIMIT = 8000

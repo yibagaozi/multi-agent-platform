@@ -59,6 +59,15 @@ def test_agents_exchange_code_through_the_team_repository():
     assert "__pycache__" not in git("ls-tree", "-r", "--name-only", "main", cwd=sandbox.team_repo())
 
 
+def test_nested_script_and_test_paths_work_in_both_modes():
+    assert call("dev-1", "write_file", path="pkg/hello.py", content="print(42)").ok
+    result = call("dev-1", "run_python", path="pkg/hello.py")
+    assert result.ok and result.output.strip() == "42"
+    assert call("dev-1", "write_file", path="pkg/test_ok.py",
+                content="def test_ok():\n    assert 2 + 2 == 4\n").ok
+    result = call("dev-1", "run_tests", path="pkg")
+    assert result.ok and "1 passed" in result.output
+
 def test_conflicting_merge_is_undone_and_names_the_files():
     call("dev-1", "write_file", path="notes.md", content="from dev-1\n")
     call("dev-2", "write_file", path="notes.md", content="from dev-2\n")

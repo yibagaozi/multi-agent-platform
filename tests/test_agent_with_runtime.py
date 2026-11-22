@@ -50,6 +50,9 @@ class _Stream:
     def raise_for_status(self):
         pass
 
+    def close(self):
+        pass
+
     def iter_lines(self, decode_unicode=False):
         return [f"data: {json.dumps(chunk)}" for chunk in self._chunks] + ["data: [DONE]"]
 

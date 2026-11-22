@@ -148,7 +148,7 @@ memory_dir(agent_id: str) -> Path
 reset_all(keep_memory: bool = True) -> None
 ```
 
-- 每个测试任务开始前调用,保证工作目录干净,同时让记忆跨任务累积。
+- 仅在需要独立新工作区的边界调用。Mid Test 同场景的 Task 1、Task 2 必须保留聊天和工作区,不能在它们之间重置。C 的执行器在场景边界使用新子进程及新沙箱根目录。
 - 单次工具调用崩溃不会影响其他沙箱,也不会中断评测进程。
 
 ### 6. 工具清单
@@ -322,7 +322,7 @@ memory_dir(agent_id: str) -> Path
 reset_all(keep_memory: bool = True) -> None
 ```
 
-- Call it before each test task. Workspaces start clean while memory accumulates across tasks.
+- Reset only at independent workspace boundaries. Related Mid Test tasks share their team, dialogue and files. Module C uses a fresh process and sandbox root per scenario and never resets between its related tasks.
 - A crashed tool call does not affect other sandboxes or stop the evaluation process.
 
 ### 6. Tool Reference
@@ -341,3 +341,11 @@ reset_all(keep_memory: bool = True) -> None
 | Git      | `git_commit`  | `message`                          | Commits all changes in the workspace           | No       |
 | Git      | `git_push`    | `remote="origin"`, `branch="main"` | Pushes to GitHub                               | Yes      |
 | Handoff  | `share_file`  | `path`, `to_agent`                 | Copies a file into the recipient's `inbox/`    | No       |
+
+## Module C implementation / 记忆与评测接入
+
+- `MemoryStore(root, namespace)` is a callable `(agent_id, task_text) -> str` and plugs into `Team(memory=store)`. It provides `add`, `retrieve`, and post-review `consolidate` with evidence provenance. See [memory and evaluation guide](memory_evaluation.md).
+- `Team(..., on_trace=None)` and `Agent(..., on_trace=None)` add optional failure-isolated observers. Events include complete model-visible messages, tool results, human questions/answers, approvals, attempts and task boundaries before history trimming. Existing runtime event summaries remain unchanged.
+- `RunResult.ok` and runtime task `ok` describe execution only. C reports independent acceptance (`passed`, `failed`, `unjudged`, `error`) and counts confirmed completion only when execution and acceptance both succeed.
+- Use top-level goal wall time for total execution duration; do not sum nested subtask wall time. Count tokens from LLM events only. Validation, review and memory-consolidation calls are tagged separately.
+- The team now primarily exchanges deliverables through `git_sync`, `git_submit`, `git_merge`, `git_publish`; `share_file` remains available. The CLI suite adapter uses the runtime's current tool registry rather than assuming this document's earlier tool list is exhaustive.

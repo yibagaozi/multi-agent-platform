@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "title": "Offline infrastructure demonstration (not an instructor test)",
+  "scenarios": [
+    {
+      "id": "continuity-demo",
+      "lead": "lead",
+      "members": [
+        {"id": "lead", "title": "Demonstration agent", "prompt": "Complete the requested text-file tasks using tools."}
+      ],
+      "tasks": [
+        {
+          "id": "first",
+          "prompt": "Write notes.txt containing first task.",
+          "checks": [{"type": "file_contains", "agent_id": "lead", "path": "notes.txt", "text": "first task"}]
+        },
+        {
+          "id": "second",
+          "prompt": "Read the existing notes.txt and append second task, keeping the first line.",
+          "checks": [
+            {"type": "file_contains", "agent_id": "lead", "path": "notes.txt", "text": "first task\nsecond task"}
+          ]
+        }
+      ],
+      "offline_responses": {
+        "lead": [
+          {"tool_calls": [{"id": "write-1", "name": "write_file", "args": {"path": "notes.txt", "content": "first task"}}]},
+          {"content": "Created notes.txt."},
+          {"tool_calls": [{"id": "read-2", "name": "read_file", "args": {"path": "notes.txt"}}]},
+          {"tool_calls": [{"id": "write-2", "name": "write_file", "args": {"path": "notes.txt", "content": "first task\nsecond task"}}]},
+          {"content": "Updated the existing notes.txt."}
+        ]
+      }
+    }
+  ]
+}

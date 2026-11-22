@@ -34,9 +34,10 @@ gets QA's integrated code and failing test. A sub-task's result says which branc
 Humans are reached through one callback, `human(agent_id, request)`, serialised so parallel
 agents ask one at a time. `auto_human()` answers unattended runs.
 
-Sessions. Agents remember their earlier tasks, which a chat needs and an evaluation must not
-have. `new_session()` forgets every conversation; the evaluator calls it before each test
-task, together with module B's `reset_all()`.
+Sessions. Agents remember earlier tasks. `new_session()` forgets every conversation when a
+caller explicitly starts an independent session. Related tasks in one evaluation scenario
+must retain that history and their workspaces. Module C uses a fresh process and sandbox
+root at scenario boundaries rather than resetting between related tasks.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ from typing import Callable, Iterable
 from .agent import Agent, AgentSpec, HumanRequest, InternalTool, MemoryProvider, RunResult, ToolContext
 from .contracts import RuntimeAPI, ToolResult
 from .roles import DEFAULT_TEAM, Role
+from .tracing import TraceCallback, emit
 
 log = logging.getLogger(__name__)
 
@@ -134,6 +136,7 @@ class Team:
         queue_timeout_s: float = 300,  # longest wait in a busy teammate's line
         id_prefix: str | None = None,
         spec_overrides: dict | None = None,  # e.g. {"temperature": 0.2, "deadline_s": 300}
+        on_trace: TraceCallback | None = None,
     ) -> None:
         roster = list(members)
         ids = [agent_id for agent_id, _ in roster]
@@ -152,6 +155,7 @@ class Team:
         self._rt = runtime
         self._human = human or auto_human()
         self._on_message = on_message
+        self._on_trace = on_trace
         self.lead = lead
         self.max_depth = max_depth
         self.subtask_retries = subtask_retries
@@ -182,7 +186,8 @@ class Team:
             if agent_id != lead:
                 tools.append(InternalTool(ASK_PM_SCHEMA, self._ask_pm, waits_on_others=True))
             settings = {"tools": list(role.tools), "allow_ask_human": role.can_ask_human, **(spec_overrides or {})}
-            agent = Agent(AgentSpec(agent_id, role.prompt, **settings), runtime, internal_tools=tools, memory=memory)
+            agent = Agent(AgentSpec(agent_id, role.prompt, **settings), runtime,
+                          internal_tools=tools, memory=memory, on_trace=on_trace)
             self.members[agent_id] = Member(agent_id, role, agent, frozenset(a for a, _ in targets))
 
     # --- what humans and the evaluator call -----------------------------------------------
@@ -237,6 +242,8 @@ class Team:
         """
         member = self.members[agent_id]
         start = time.time() if start is None else start  # a sub-task's clock starts when delegated
+        emit(self._on_trace, "task_start", agent_id, task_id, kind=kind, text=text,
+             parent_task_id=task_id.rsplit(".", 1)[0] if kind == "subtask" else None)
         if not self._claim(agent_id):
             res = RunResult(False, "queue_timeout",
                             f"{agent_id} stayed busy for {self.queue_timeout_s:g} s, so this task never started.",
@@ -295,7 +302,7 @@ class Team:
         try:
             res = member.agent.run(task_id, prompt, history=member.history if fork is None else fork)
             while res.waiting_for_human:
-                reply = self._ask(member.agent_id, res.suspension.request)
+                reply = self._ask(member.agent_id, res.suspension.request, task_id=task_id)
                 res = member.agent.resume(res.suspension, **reply)
         except Exception as exc:  # a bug here must cost one task, not the session or the eval run
             log.exception("task %s on %s crashed", task_id, member.agent_id)
@@ -306,12 +313,14 @@ class Team:
                 member.history = _recent(member.history + res.new_messages, self.history_limit)
         return res
 
-    def _ask(self, agent_id: str, request: HumanRequest) -> dict:
+    def _ask(self, agent_id: str, request: HumanRequest, *, task_id: str | None = None) -> dict:
         try:
             with self._human_lock:
                 reply = self._human(agent_id, request) or {}
         except Exception:
             log.exception("human handler failed; treating it as no answer")
+            emit(self._on_trace, "human_handler_error", agent_id, task_id,
+                 error="human handler failed; treated as no answer")
             reply = {}
         answer = str(reply.get("answer") or "")
         if request.kind == "approval":
@@ -319,6 +328,10 @@ class Team:
         return {"answer": answer}
 
     def _log_task(self, kind: str, agent_id: str, task_id: str, start: float, text: str, res: RunResult) -> None:
+        emit(self._on_trace, "task_finish", agent_id, task_id, kind=kind, text=text,
+             execution_ok=res.ok, stop_reason=res.stop_reason, output=res.output,
+             wall_ms=int((time.time() - start) * 1000), active_ms=res.duration_ms,
+             usage=res.usage, new_messages=res.new_messages)
         try:
             self._rt.log_event(
                 "task", kind, agent_id, task_id, start, ok=res.ok,
@@ -507,6 +520,7 @@ class Team:
     def _post(self, speaker: str, text: str) -> None:
         with self._lock:
             self.group.append((speaker, text))
+        emit(self._on_trace, "group_message", speaker, None, text=text)
         if self._on_message is not None:
             try:
                 self._on_message(speaker, text)

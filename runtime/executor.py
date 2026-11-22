@@ -52,7 +52,9 @@ class Context:
 
     def relative(self, path: str) -> str:
         """A checked path relative to the workspace, so it holds inside the container too."""
-        return str(self.path(path).relative_to(self.workspace))
+        # Forward slashes also work on Windows; backslashes do not work inside
+        # the Linux containers used by a Windows host.
+        return self.path(path).relative_to(self.workspace).as_posix()
 
     @property
     def python(self) -> str:

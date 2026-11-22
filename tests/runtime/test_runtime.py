@@ -140,6 +140,7 @@ def fake_stream(monkeypatch, chunks):
     class FakeResponse:
         def raise_for_status(self): pass
         def iter_lines(self, decode_unicode): return [f"data: {json.dumps(c)}" for c in chunks] + ["data: [DONE]"]
+        def close(self): sent["closed"] = True
 
     sent = {}
     monkeypatch.setattr(llm._session, "post", lambda url, **kw: sent.update(kw) or FakeResponse())
@@ -157,6 +158,20 @@ def test_chat_rebuilds_streamed_tool_calls(monkeypatch):
     assert response.usage == {"prompt_tokens": 10, "completion_tokens": 5}
     assert sent["json"]["stream"] and sent["json"]["max_tokens"] == config.LLM_MAX_TOKENS
     assert all("critical" not in t for t in sent["json"]["tools"])
+    assert sent["closed"]
+
+
+@pytest.mark.parametrize("end_marker", ["data: [DONE]", "data:[DONE]", "data: [DONE]   "])
+def test_stream_stops_at_done_without_waiting_for_server_disconnect(end_marker):
+    class KeptOpenResponse:
+        def iter_lines(self, decode_unicode):
+            yield 'data: {"choices":[{"delta":{"content":"OK"}}]}'
+            yield 'data: {"choices":[],"usage":{"completion_tokens":1}}'
+            yield end_marker
+            raise RuntimeError("Stream was read after its logical end")
+
+    message, usage = llm._collect(KeptOpenResponse())
+    assert message["content"] == "OK" and usage["completion_tokens"] == 1
 
 
 def test_malformed_arguments_come_back_as_the_raw_string(monkeypatch):

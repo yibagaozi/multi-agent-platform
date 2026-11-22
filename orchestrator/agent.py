@@ -18,10 +18,12 @@ import hashlib
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable, Literal
 
 from .contracts import LLMResponse, RuntimeAPI, ToolResult
+from .tracing import TraceCallback, emit
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +80,7 @@ class AgentSpec:
     max_repeat_errors: int = 3  # same failing call this many times in a row ends the run
     allow_ask_human: bool = True
     approval_tools: frozenset[str] = DEFAULT_APPROVAL_TOOLS  # pause for a human before running
+    max_repeat_successes: int = 3  # identical call AND result; 0 disables the no-progress guard
 
 
 @dataclass
@@ -109,6 +112,7 @@ class ToolOutcome:
     args: dict
     ok: bool
     error_type: str | None
+    output_fingerprint: str = ""
 
 
 @dataclass
@@ -134,6 +138,7 @@ class RunState:
     usage: dict = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
     outcomes: list[ToolOutcome] = field(default_factory=list)
     last_text: str = ""
+    attempt_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
 @dataclass
@@ -189,6 +194,22 @@ def repeated_error(outcomes: list[ToolOutcome], limit: int) -> str | None:
     return None
 
 
+def repeated_success(outcomes: list[ToolOutcome], limit: int) -> tuple[str, str] | None:
+    """Ignore suppressed calls; a different action/result permits verification again."""
+    actual = [item for item in outcomes if item.error_type != "no_progress"]
+    if limit < 1 or len(actual) < limit:
+        return None
+    tail = actual[-limit:]
+    if not all(item.ok and item.output_fingerprint for item in tail):
+        return None
+    keys = {(item.name, json.dumps(item.args, sort_keys=True, ensure_ascii=False, default=str),
+             item.output_fingerprint) for item in tail}
+    if len(keys) == 1:
+        name, args, _ = keys.pop()
+        return name, args
+    return None
+
+
 class Agent:
     def __init__(
         self,
@@ -198,12 +219,14 @@ class Agent:
         internal_tools: list[InternalTool] | None = None,
         memory: MemoryProvider | None = None,
         clock: Callable[[], float] = time.monotonic,
+        on_trace: TraceCallback | None = None,
     ) -> None:
         self.spec = spec
         self._rt = runtime
         self._internal = {_tool_name(t.schema): t for t in internal_tools or []}
         self._memory = memory
         self._clock = clock
+        self._on_trace = on_trace
         self._b_tools, self._all_tools, self._schemas = self._build_toolset()
 
     def run(self, task_id: str, user_input: str, history: list[dict] | None = None) -> RunResult:
@@ -211,6 +234,7 @@ class Agent:
         messages = [self._system_message(user_input), *(history or [])]
         state = RunState(self.spec.agent_id, task_id, messages, first_new=len(messages))
         messages.append({"role": "user", "content": user_input})
+        self._trace(state, "agent_start", messages=messages)
         return self._drive(state, start)
 
     def resume(self, suspension: Suspension, *, answer: str = "", approved: bool = False) -> RunResult:
@@ -225,6 +249,8 @@ class Agent:
             raise ValueError(f"suspension belongs to {state.agent_id}, not {self.spec.agent_id}")
         start = self._clock()
         req = suspension.request
+        self._trace(state, "human_reply", kind=req.kind, tool=req.tool,
+                    call_id=req.call_id, answer=answer, approved=approved)
         if req.kind == "question":
             result = ToolResult(True, answer.strip() or "(The human gave no answer.)", None, 0)
         elif approved:
@@ -268,6 +294,8 @@ class Agent:
                 return self._finish(state, start, False, "deadline", state.last_text or "Ran out of time.")
 
             state.steps += 1
+            self._trace(state, "model_request", messages=state.messages, tools=self._schemas,
+                        step=state.steps)
             try:
                 resp = self._rt.chat(
                     state.messages,
@@ -282,6 +310,7 @@ class Agent:
 
             _add_usage(state.usage, resp.usage)
             state.messages.append(_assistant_message(resp))
+            self._trace(state, "model_response", message=state.messages[-1], usage=resp.usage)
             if resp.content:
                 state.last_text = resp.content
             if not resp.tool_calls:
@@ -290,12 +319,17 @@ class Agent:
 
     def _record(self, state: RunState, call_id: str, name: str, args, result: ToolResult) -> None:
         state.messages.append(_tool_message(call_id, result))
+        self._trace(state, "tool_result", name=name, args=args, ok=result.ok,
+                    error_type=result.error_type, message=state.messages[-1])
         state.outcomes.append(
-            ToolOutcome(name, args if isinstance(args, dict) else {}, result.ok, result.error_type)
+            ToolOutcome(name, args if isinstance(args, dict) else {}, result.ok, result.error_type,
+                        hashlib.sha256(result.output.encode()).hexdigest())
         )
 
     def _suspend(self, state: RunState, request: HumanRequest, start: float) -> RunResult:
         log.info("%s/%s waiting for human (%s)", state.agent_id, state.task_id, request.kind)
+        self._trace(state, "human_request", kind=request.kind, tool=request.tool,
+                    args=request.args, call_id=request.call_id, prompt=request.prompt)
         return self._finish(state, start, False, "waiting_human", request.prompt,
                             suspension=Suspension(request, state))
 
@@ -311,6 +345,9 @@ class Agent:
         suspension: Suspension | None = None,
     ) -> RunResult:
         state.active_ms += int((self._clock() - start) * 1000)
+        self._trace(state, "agent_pause" if suspension else "agent_finish", ok=ok,
+                    stop_reason=reason, output=output, active_ms=state.active_ms,
+                    usage=state.usage, new_messages=state.messages[state.first_new:])
         return RunResult(
             ok=ok,
             stop_reason=reason,
@@ -326,6 +363,10 @@ class Agent:
     def _past_deadline(self, state: RunState, start: float) -> bool:
         limit = self.spec.deadline_s
         return limit is not None and state.active_ms / 1000 + self._clock() - start >= limit
+
+    def _trace(self, state: RunState, event: str, **payload) -> None:
+        emit(self._on_trace, event, state.agent_id, state.task_id,
+             attempt_id=state.attempt_id, **payload)
 
     # --- tool dispatch -------------------------------------------------------------------
 
@@ -351,6 +392,12 @@ class Agent:
         if name not in self._b_tools:
             available = ", ".join(sorted(self._all_tools))
             return _error("invalid_args", f"Unknown tool `{name}`. Available: {available}")
+
+        previous = repeated_success(state.outcomes, self.spec.max_repeat_successes)
+        if previous == (name, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)):
+            return _error("no_progress", "This exact tool call already succeeded repeatedly with the "
+                          "same output. It was not executed again. Use the existing evidence to "
+                          "report your findings, or take a different action if something must change.")
 
         if name in self.spec.approval_tools:
             return self._approval_request(call_id, name, args)

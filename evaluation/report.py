@@ -1,0 +1,87 @@
+"""Regenerate reports solely from preserved result files."""
+
+import json
+from pathlib import Path
+
+from .metrics import summarize
+from .recording import write_json
+
+
+def generate_report(run_dir: str | Path) -> dict:
+    directory = Path(run_dir)
+    run = json.loads((directory / "run.json").read_text(encoding="utf-8"))
+    scenarios, records, tokens, overhead = [], [], {}, {}
+    suite = json.loads((directory / "suite.json").read_text(encoding="utf-8"))
+    for sid in run["scenario_ids"]:
+        path = directory / "scenarios" / sid / "result.json"
+        if not path.exists():
+            from .worker import blocked_records
+            config = next(s for s in suite["scenarios"] if s["id"] == sid)
+            scene = {"scenario_id": sid, "status": "missing", "error": "No worker result",
+                     "records": blocked_records(config, "No worker result")}
+        else:
+            scene = json.loads(path.read_text(encoding="utf-8"))
+        scenarios.append(scene)
+        records.extend({**row, "scenario_id": sid} for row in scene.get("records", []))
+        for stage, usage in scene.get("tokens", {}).items():
+            total = tokens.setdefault(stage, {"prompt_tokens": 0, "completion_tokens": 0})
+            for key in total:
+                total[key] += usage.get(key, 0)
+        for stage, duration in scene.get("overhead_ms", {}).items():
+            overhead[stage] = overhead.get(stage, 0) + duration
+    summary = summarize(records)
+    active = {}
+    for scene in scenarios:
+        for aid, duration in scene.get("summary", {}).get("active_ms_by_agent", {}).items():
+            key = scene["scenario_id"] + "/" + aid
+            active[key] = duration
+    summary["active_ms_by_agent"] = active
+    report = {"run": run, "summary": summary, "tokens": tokens, "overhead_ms": overhead,
+              "scenarios": scenarios}
+    write_json(directory / "report.json", report)
+    lines = ["# Evaluation report", "", f"Run: `{run['run_id']}`", "",
+             f"Mode: **{run['mode']}**; human: **{run['human']}**; memory retrieval: **{run['memory']}**.", "",
+             "Offline scripted results validate infrastructure only; they are not Mid Test performance.", "",
+             "Confirmed completion requires normal execution AND passed acceptance. Unjudged, review errors and blocked tasks remain in the denominator.", "",
+             "| Level | Assigned | Execution success | Confirmed completed | Failed acceptance | Unjudged | Review errors |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for kind in ("goal", "subtask"):
+        part = summary[kind]
+        lines.append(f"| {kind} | {part['assigned']} | {part['execution_succeeded']} | "
+                     f"{part['confirmed_completed']} | {part['acceptance']['failed']} | "
+                     f"{part['acceptance']['unjudged']} | {part['acceptance']['error']} |")
+    rate = summary["goal"]["confirmed_completion_rate"]
+    lines += ["", f"Confirmed goal completion proportion: {rate:.1%}." if rate is not None else "No goals recorded.",
+              "This is provisional when any goals remain unjudged, blocked, or have review errors.", "",
+              f"Execution wall time (goal tasks only, including human waits): {summary['execution_wall_ms']} ms.", "",
+              "## Tokens by stage", "", "```json", json.dumps(tokens, indent=2), "```", "",
+              "Additional validation/review/consolidation call time (ms): " + json.dumps(overhead) + ".", "",
+              "Execution failure modes: " + json.dumps(summary["execution_failure_modes"]) + ".", "",
+              "## Tasks", ""]
+    for scene in scenarios:
+        lines += [f"### {scene['scenario_id']} — {scene['status']}", ""]
+        if scene.get("error"):
+            lines += [f"Blocked/error: {scene['error']}", ""]
+        lines += ["Memory record counts before: " + json.dumps(scene.get("memory_before", {}))
+                  + "; after: " + json.dumps(scene.get("memory_after", {})) + ".", ""]
+        for row in scene.get("records", []):
+            lines += [f"- `{row['task_id']}` ({row.get('kind', 'goal')}): execution={row['execution_ok']}; "
+                      f"acceptance={row['acceptance_status']}; wall={row['wall_ms']} ms; "
+                      f"active={row['active_ms']} ms; stop={row['stop_reason']}."]
+            if row.get("artifacts"):
+                lines.append(f"  - [Artifacts](scenarios/{scene['scenario_id']}/{row['artifacts']})")
+            if not row["execution_ok"]:
+                lines.append("  - Execution detail: " + row.get("output", "")[:1000].replace("\n", " "))
+            for check in [*row.get("checks", []), *row.get("review", [])]:
+                detail = check.get("reason", check.get("error", "See JSON evidence"))
+                lines.append(f"  - {check['id']}: {check['status']} — {detail}")
+            consolidation = row.get("consolidation", {})
+            lines.append(f"  - Memory: {consolidation.get('status', 'not run')}; "
+                         f"lessons={len(consolidation.get('added', []))}"
+                         + (f"; error={consolidation['error']}" if consolidation.get("error") else ""))
+        lines.append("")
+    lines += ["## Evidence and limitations", "",
+              "Each scenario directory contains config, full trace, stage-tagged runtime events, task artifact snapshots and judgments. Artifacts are captured after the goal, not independently at each subtask finish.", "",
+              "Model judgments are evidence-based assessments, not guaranteed ground truth. Inspect criterion evidence and independently verify critical behavior. Review/extraction time and tokens are reported separately from task execution.", ""]
+    (directory / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    return report
