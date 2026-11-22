@@ -114,10 +114,13 @@ def _init_team_repo() -> None:
     team = team_repo()
     team.mkdir(parents=True, exist_ok=True)
     _git("init", "--quiet", "--bare", "--initial-branch=main", cwd=team)
-    tree = _git("mktree", cwd=team, input="")
+    # Name the repository: with safe.bareRepository=explicit in the user's git config, git
+    # refuses a bare repository it only finds through the working directory.
+    bare = ["--git-dir", str(team)]
+    tree = _git(*bare, "mktree", cwd=team, input="")
     identity = ["-c", "user.name=team", "-c", "user.email=team@agents.local"]
-    commit = _git(*identity, "commit-tree", tree, "-m", "Initial commit", cwd=team)
-    _git("update-ref", "refs/heads/main", commit, cwd=team)
+    commit = _git(*bare, *identity, "commit-tree", tree, "-m", "Initial commit", cwd=team)
+    _git(*bare, "update-ref", "refs/heads/main", commit, cwd=team)
 
 
 def _clone(info: SandboxInfo) -> None:
