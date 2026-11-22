@@ -5,7 +5,7 @@ import pytest
 
 from orchestrator import ASK_HUMAN, ASK_PM, DELEGATE, NO_HUMAN, Team, software_team
 from orchestrator.cli import handle
-from orchestrator.team import _reaches, _recent
+from orchestrator.team import NO_RESULT_YET, _fork, _reaches, _recent
 from tests.fakes import ALL_TOOLS, FakeRuntime, call, ok, say
 
 
@@ -311,6 +311,71 @@ def test_developer_question_is_answered_by_the_pm(tmp_path):
     assert "The overall goal:\nbuild the server" in prompt
     assert last_message(rt, 3) == "Use 8080."
     assert [e[0] for e in task_events(rt)] == ["subtask", "goal"]  # a question is not a task
+
+
+def test_pm_answers_a_question_with_its_plan_in_view(tmp_path):
+    scripts = {
+        "pm": [delegate(("dev-1", "write parser.py; call load_config()"),
+                        ("dev-2", "write config.py with load_config(path)")),
+               say("It takes a path."), say("all done")],
+        "dev-1": [call(ASK_PM, {"question": "What does load_config take?"}, call_id="q"), say("parser done")],
+        "dev-2": [say("config done")],
+    }
+    rt, team = make([], tmp_path, scripts=scripts)
+    team.assign("build a parser")
+
+    consult = calls_by(rt, "pm")[1]["messages"]  # a copy of the PM's own conversation, then the question
+    assert [m["role"] for m in consult] == ["system", "user", "assistant", "tool", "user"]
+    assert consult[1]["content"] == "build a parser"
+    assert "load_config(path)" in consult[2]["tool_calls"][0]["function"]["arguments"]  # dev-2's brief
+    assert consult[3] == {"role": "tool", "tool_call_id": "d1", "content": NO_RESULT_YET}
+    assert consult[4]["content"].startswith("dev-1 is blocked on t-1.1 and asks you:")
+
+
+def test_answers_given_while_delegating_reach_the_pms_own_task(tmp_path):
+    rt, team = make([delegate(("dev-1", "start the server")), call(ASK_PM, {"question": "Which port?"}, call_id="q"),
+                     say("Use 8080."), say("server runs on 8080"), say("done")], tmp_path)
+    team.assign("build the server")
+
+    result = calls_by(rt, "pm")[-1]["messages"][-1]["content"]
+    assert result.endswith("While they worked, you answered these questions:\n"
+                           "- dev-1 asked: Which port?\n  You answered: Use 8080.")
+    # The side run is not stored on its own: the delegation result already carries it.
+    assert [m["role"] for m in team.members["pm"].history] == ["user", "assistant", "tool", "assistant"]
+
+
+def test_a_later_question_sees_the_earlier_answers(tmp_path):
+    rt, team = make([delegate(("dev-1", "build the api")),
+                     call(ASK_PM, {"question": "JSON or YAML?"}, call_id="q1"), say("JSON."),
+                     call(ASK_PM, {"question": "Tabs or spaces?"}, call_id="q2"), say("Spaces."),
+                     say("api built"), say("done")], tmp_path)
+    team.assign("build it")
+
+    second = calls_by(rt, "pm")[2]["messages"]
+    assert [m["role"] for m in second] == ["system", "user", "assistant", "tool", "user", "assistant", "user"]
+    assert "JSON or YAML?" in second[4]["content"] and second[5]["content"] == "JSON."
+    assert "Tabs or spaces?" in second[6]["content"]
+    assert calls_by(rt, "pm")[-1]["messages"][-1]["content"].count("You answered:") == 2
+
+
+def test_question_outside_a_delegation_is_answered_from_the_pms_history(tmp_path):
+    rt, team = make([call(ASK_PM, {"question": "Which port?"}, call_id="q"), say("Use 8080."), say("ok")], tmp_path)
+    team.direct_message("dev-1", "start the server")
+
+    assert [m["role"] for m in calls_by(rt, "pm")[0]["messages"]] == ["system", "user"]
+    assert [m["role"] for m in team.members["pm"].history] == ["user", "assistant"]  # nothing else carries it
+
+
+def test_fork_gives_every_call_still_in_flight_a_placeholder_reply():
+    asked = {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}
+    conversation = [{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}, asked,
+                    {"role": "tool", "tool_call_id": "a", "content": "done"}]
+    fork = _fork(conversation)
+
+    assert fork[:3] == conversation[1:]  # the system message is dropped, the rest is kept
+    assert fork[3:] == [{"role": "tool", "tool_call_id": c, "content": NO_RESULT_YET} for c in ("b", "c")]
+    assert len(conversation) == 4  # the original is untouched
+    assert _fork([{"role": "user", "content": "hi"}]) == [{"role": "user", "content": "hi"}]
 
 
 def test_pm_asks_the_human_when_it_cannot_decide(tmp_path):

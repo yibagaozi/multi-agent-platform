@@ -18,7 +18,10 @@ runs on the deadline of the agent doing it.
 
 Questions. Teammates without `can_ask_human` ask the lead with `ask_pm`. The lead answers
 in a side run on the asker's task id, without interrupting its own task, and asks the human
-only when it cannot decide. Approvals for critical tools still go straight to the human.
+only when it cannot decide. While the lead waits in `delegate`, that side run starts from a
+copy of its conversation, so it answers with its plan in view, and the answers are added to
+the `delegate` result, so its own task sees them too. Approvals for critical tools still go
+straight to the human.
 
 Humans are reached through one callback, `human(agent_id, request)`, serialised so parallel
 agents ask one at a time. `auto_human()` answers unattended runs.
@@ -53,6 +56,7 @@ Listener = Callable[[str, str], None]  # (speaker, text), for showing the conver
 
 NO_HUMAN = ("No human is available right now. Make a reasonable assumption, say what you "
             "assumed, and continue.")
+NO_RESULT_YET = "No result yet: this call is still in progress."
 
 ASK_PM_SCHEMA = {
     "type": "function",
@@ -93,6 +97,14 @@ class Member:
     agent: Agent
     delegates_to: frozenset[str]  # agent ids this member may hand work to
     history: list[dict] = field(default_factory=list)  # this agent's own conversation, all tasks
+
+
+@dataclass
+class _Waiting:
+    """The lead's conversation while it waits in `delegate`, and what it answered meanwhile."""
+
+    messages: list[dict]  # ready to continue: calls still in flight have a placeholder reply
+    answered: list[tuple[str, str, str]] = field(default_factory=list)  # (asker, question, answer)
 
 
 class Team:
@@ -144,6 +156,7 @@ class Team:
         self._lines: dict[str, deque] = {}  # agent -> tickets of tasks waiting for it, oldest first
         self._waits: dict[str, set[str]] = {}  # wait-for graph: agent -> agents it is waiting on
         self._texts: dict[str, str] = {}  # task id -> the brief it was started with
+        self._waiting: dict[str, _Waiting] = {}  # the lead's task id -> its conversation while it delegates
 
         self.members: dict[str, Member] = {}
         for agent_id, role in roster:
@@ -247,9 +260,16 @@ class Team:
             self._busy.discard(agent_id)
             self._free.notify_all()
 
-    def _attempt(self, member: Member, task_id: str, prompt: str) -> RunResult:
+    def _attempt(self, member: Member, task_id: str, prompt: str, *,
+                 fork: list[dict] | None = None) -> RunResult:
+        """Run one task on `member`, pausing for the human as often as it asks.
+
+        With `fork`, the run continues from that conversation instead of the member's history
+        and leaves the history alone: a fork is a side branch, and whoever made it carries
+        the conclusion back.
+        """
         try:
-            res = member.agent.run(task_id, prompt, history=member.history)
+            res = member.agent.run(task_id, prompt, history=member.history if fork is None else fork)
             while res.waiting_for_human:
                 reply = self._ask(member.agent_id, res.suspension.request)
                 res = member.agent.resume(res.suspension, **reply)
@@ -257,8 +277,9 @@ class Team:
             log.exception("task %s on %s crashed", task_id, member.agent_id)
             return RunResult(False, "crash", f"Crashed: {exc!r}", 0, 0,
                              {"prompt_tokens": 0, "completion_tokens": 0})
-        with self._lock:
-            member.history = _recent(member.history + res.new_messages, self.history_limit)
+        if fork is None:
+            with self._lock:
+                member.history = _recent(member.history + res.new_messages, self.history_limit)
         return res
 
     def _ask(self, agent_id: str, request: HumanRequest) -> dict:
@@ -326,6 +347,8 @@ class Team:
                                  f"for {target} would never end. Put what you need from them in your reply instead.")
             self._waits.setdefault(ctx.agent_id, set()).update(names)
             planned = [(target, self._child_id(ctx.task_id), task) for target, task in jobs]
+            if ctx.agent_id == self.lead:  # teammates may ask it questions while it waits
+                self._waiting[ctx.task_id] = _Waiting(_fork(ctx.messages))
 
         def work(job: tuple[str, str, str]):
             target, sub_id, task = job
@@ -344,6 +367,7 @@ class Team:
         finally:
             with self._lock:
                 self._waits[ctx.agent_id].difference_update(names)
+                waiting = self._waiting.pop(ctx.task_id, None)
 
         parts = []
         for target, sub_id, res, back in results:
@@ -351,6 +375,10 @@ class Team:
                 parts.append(f"{target} finished sub-task {sub_id}:\n{res.output}{back}")
             else:
                 parts.append(f"{target} could not finish sub-task {sub_id} ({res.stop_reason}): {res.output}{back}")
+        if waiting and waiting.answered:  # said in a side run, so this run has not seen it yet
+            notes = "\n".join(f"- {asker} asked: {question}\n  You answered: {answer}"
+                              for asker, question, answer in waiting.answered)
+            parts.append(f"While they worked, you answered these questions:\n{notes}")
         all_ok = all(res.ok for _, _, res, _ in results)
         return ToolResult(all_ok, "\n\n---\n\n".join(parts), None if all_ok else "runtime_error",
                           max(res.duration_ms for _, _, res, _ in results))
@@ -384,7 +412,17 @@ class Team:
         )
         self._post(ctx.agent_id, f"@{self.lead} {question}")
         with self._consult_lock:
-            res = self._attempt(self.members[self.lead], ctx.task_id, prompt)
+            with self._lock:
+                waiting = self._waiting.get(ctx.task_id.split(".")[0])
+            res = self._attempt(self.members[self.lead], ctx.task_id, prompt,
+                                fork=waiting.messages if waiting else None)
+            if waiting and res.ok:
+                # The next question in this delegation sees this one, and so does the lead's
+                # own task once `delegate` returns. The asker is still blocked here, so the
+                # delegation cannot have ended and `waiting` is still the live record.
+                waiting.messages += [{"role": "user", "content": prompt},
+                                     {"role": "assistant", "content": res.output}]
+                waiting.answered.append((ctx.agent_id, question, res.output))
         self._post(self.lead, res.output)
         if res.ok:
             return ToolResult(True, res.output, None, res.duration_ms)
@@ -477,6 +515,23 @@ def _reaches(waits: dict[str, set[str]], start: str, goal: str) -> bool:
             seen.add(agent)
             stack.extend(waits.get(agent, ()))
     return False
+
+
+def _fork(messages: list[dict]) -> list[dict]:
+    """Copy a conversation that is waiting on tool calls so that it can be continued.
+
+    The model may only be called again once every tool call has a reply, so calls still in
+    flight get a placeholder. The system message is dropped: the agent adds its own.
+    """
+    fork = [m for m in messages if m.get("role") != "system"]
+    for i in range(len(fork) - 1, -1, -1):
+        calls = fork[i].get("tool_calls")
+        if fork[i].get("role") == "assistant" and calls:
+            replied = {m.get("tool_call_id") for m in fork[i + 1:] if m.get("role") == "tool"}
+            fork += [{"role": "tool", "tool_call_id": c["id"], "content": NO_RESULT_YET}
+                     for c in calls if c["id"] not in replied]
+            break
+    return fork
 
 
 def _recent(messages: list[dict], limit: int) -> list[dict]:

@@ -225,6 +225,22 @@ def test_internal_tool_is_handled_locally():
     assert rt.chat_calls[1]["messages"][-1]["content"] == "port=8080"
 
 
+def test_internal_tool_gets_a_copy_of_the_conversation_so_far():
+    seen = []
+
+    def peek(ctx, args):
+        seen.append([m["role"] for m in ctx.messages])
+        ctx.messages.clear()  # a copy: changing it must not touch the run
+        return ok("fine")
+
+    tool = InternalTool({"type": "function", "function": {"name": "peek", "parameters": {"type": "object"}}}, peek)
+    rt = FakeRuntime([call("peek"), say("done")])
+    res = make(rt, internal_tools=[tool]).run("t-1", "go")
+
+    assert seen == [["system", "user", "assistant"]]
+    assert res.ok and [m["role"] for m in res.new_messages] == ["user", "assistant", "tool", "assistant"]
+
+
 def test_internal_tool_name_clash_rejected():
     clash = InternalTool(schema={"function": {"name": "read_file"}}, handler=lambda c, a: ok())
     with pytest.raises(ValueError, match="clash"):

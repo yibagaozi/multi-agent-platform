@@ -84,6 +84,9 @@ class AgentSpec:
 class ToolContext:
     agent_id: str
     task_id: str
+    # The run's conversation up to this call, as a copy: the last assistant message is the
+    # one that made the call, and calls after this one in the same batch have no reply yet.
+    messages: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -371,7 +374,7 @@ class Agent:
         tool = self._internal[name]
         began = self._clock()
         try:
-            return tool.handler(ToolContext(self.spec.agent_id, state.task_id), args)
+            return tool.handler(ToolContext(self.spec.agent_id, state.task_id, list(state.messages)), args)
         except Exception as exc:
             log.exception("internal tool %s failed", name)
             return _error("internal_error", f"Orchestrator tool `{name}` failed: {exc!r}")
