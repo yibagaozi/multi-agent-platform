@@ -23,6 +23,14 @@ copy of its conversation, so it answers with its plan in view, and the answers a
 the `delegate` result, so its own task sees them too. Approvals for critical tools still go
 straight to the human.
 
+Code. Every agent's workspace is a clone of the team's git repository (module B), on a branch
+named after the agent; main holds the integrated, tested version, which QA publishes. The
+team does the bookkeeping the model would otherwise forget, through B's own tools. It saves
+an agent's work to its branch (`git_submit`) before the agent delegates and when its task
+ends. A task starts from main (`git_sync`), and a sub-task also from the branch of whoever
+delegated it (`git_merge`): a developer gets the PM's skeleton, and a developer fixing a bug
+gets QA's integrated code and failing test. A sub-task's result says which branch to merge.
+
 Humans are reached through one callback, `human(agent_id, request)`, serialised so parallel
 agents ask one at a time. `auto_human()` answers unattended runs.
 
@@ -33,6 +41,7 @@ task, together with module B's `reset_all()`.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import re
 import threading
@@ -50,6 +59,8 @@ log = logging.getLogger(__name__)
 
 DELEGATE = "delegate"
 ASK_PM = "ask_pm"
+# Module B's tools the team runs on an agent's behalf.
+SYNC, MERGE, SUBMIT = "git_sync", "git_merge", "git_submit"
 
 HumanHandler = Callable[[str, HumanRequest], dict]  # (agent_id, request) -> {"approved", "answer"}
 Listener = Callable[[str, str], None]  # (speaker, text), for showing the conversation live
@@ -134,6 +145,10 @@ class Team:
         if "." in self._prefix:
             raise ValueError("id_prefix must not contain '.'; dots mark sub-tasks")
 
+        missing = {SYNC, MERGE, SUBMIT} - {s.get("function", s).get("name") for s in runtime.list_tools()}
+        if missing:
+            raise ValueError(f"the team shares code through module B's git tools; runtime lacks {sorted(missing)}")
+
         self._rt = runtime
         self._human = human or auto_human()
         self._on_message = on_message
@@ -180,7 +195,7 @@ class Team:
         """A human message in the group chat: @agent addresses one teammate, else the lead."""
         self._post("human", text)
         target = self._mentioned(text) or self.lead
-        res = self._run_task(target, self._new_goal_id(), self._group_prompt(text), kind="goal")
+        res = self._run_task(target, self._new_goal_id(), self._group_prompt(text), kind="goal", subject=text)
         self._post(target, res.output)
         return res
 
@@ -213,8 +228,13 @@ class Team:
 
     # --- running tasks --------------------------------------------------------------------
 
-    def _run_task(self, agent_id: str, task_id: str, text: str, *, kind: str,
-                  start: float | None = None) -> RunResult:
+    def _run_task(self, agent_id: str, task_id: str, text: str, *, kind: str, start: float | None = None,
+                  subject: str | None = None, base: str | None = None) -> RunResult:
+        """Run a task on `agent_id` once it is free.
+
+        `subject` names its commits (default: text); `base` is the delegator, whose branch the
+        agent starts from on top of main.
+        """
         member = self.members[agent_id]
         start = time.time() if start is None else start  # a sub-task's clock starts when delegated
         if not self._claim(agent_id):
@@ -227,15 +247,19 @@ class Team:
             with self._lock:
                 self._texts[task_id] = text
             attempts = 1 + (self.subtask_retries if kind == "subtask" else 0)
-            prompt = text
+            prompt = text + self._sync(agent_id, task_id, base)
             for _ in range(attempts):
                 res = self._attempt(member, task_id, prompt)
                 if res.ok:
                     break
                 prompt = (f"{text}\n\nA previous attempt failed ({res.stop_reason}): {res.output}\n"
                           "Try a different approach.")
+            # Still claimed, so no other task is writing to this workspace while it is saved.
+            handoff = self._hand_off(agent_id, task_id, subject or text, res)
         finally:
             self._release(agent_id)
+        if kind == "subtask":  # the delegator needs to know where the work is; a human does not
+            res = dataclasses.replace(res, output=res.output + handoff)
         self._log_task(kind, agent_id, task_id, start, text, res)
         return res
 
@@ -353,12 +377,19 @@ class Team:
         def work(job: tuple[str, str, str]):
             target, sub_id, task = job
             self._post(ctx.agent_id, f"@{target} {task}")
-            brief = f"Task from {ctx.agent_id}:\n{task}" + self._inbox_note(target)
-            res = self._run_task(target, sub_id, brief, kind="subtask", start=delegated_at)
+            res = self._run_task(target, sub_id, f"Task from {ctx.agent_id}:\n{task}", kind="subtask",
+                                 start=delegated_at, subject=task, base=ctx.agent_id)
             self._post(target, res.output)
-            return target, sub_id, res, self._inbox_note(ctx.agent_id, target, "shared back with you")
+            return target, sub_id, res
 
+        parts = []
         try:
+            # The teammates start from the team repository, so whatever the delegator has
+            # written so far must be on its branch before they do.
+            saved = self._save(ctx.agent_id, ctx.task_id, f"hand off to {', '.join(names)}")
+            if not saved.ok:
+                parts.append(f"Your work could not be saved to your branch before they started, so "
+                             f"they could not merge it ({saved.error_type}): {saved.output}")
             if len(planned) == 1:
                 results = [work(planned[0])]
             else:
@@ -369,30 +400,59 @@ class Team:
                 self._waits[ctx.agent_id].difference_update(names)
                 waiting = self._waiting.pop(ctx.task_id, None)
 
-        parts = []
-        for target, sub_id, res, back in results:
+        for target, sub_id, res in results:
             if res.ok:
-                parts.append(f"{target} finished sub-task {sub_id}:\n{res.output}{back}")
+                parts.append(f"{target} finished sub-task {sub_id}:\n{res.output}")
             else:
-                parts.append(f"{target} could not finish sub-task {sub_id} ({res.stop_reason}): {res.output}{back}")
+                parts.append(f"{target} could not finish sub-task {sub_id} ({res.stop_reason}): {res.output}")
         if waiting and waiting.answered:  # said in a side run, so this run has not seen it yet
             notes = "\n".join(f"- {asker} asked: {question}\n  You answered: {answer}"
                               for asker, question, answer in waiting.answered)
             parts.append(f"While they worked, you answered these questions:\n{notes}")
-        all_ok = all(res.ok for _, _, res, _ in results)
+        all_ok = all(res.ok for _, _, res in results)
         return ToolResult(all_ok, "\n\n---\n\n".join(parts), None if all_ok else "runtime_error",
-                          max(res.duration_ms for _, _, res, _ in results))
+                          max(res.duration_ms for _, _, res in results))
 
-    def _inbox_note(self, agent_id: str, sender: str | None = None, phrase: str = "in your inbox") -> str:
-        """Module B copies shared files; telling the recipient about them is A's job."""
+    # --- the team repository --------------------------------------------------------------
+
+    def _sync(self, agent_id: str, task_id: str, base: str | None) -> str:
+        """Bring main, then `base`'s branch, into the agent's branch.
+
+        Returns a note for the agent's brief about whatever could not be brought in. B undoes
+        a merge that conflicts, so the workspace is still the agent's own work either way.
+        """
+        notes = []
+        res = self._git(agent_id, task_id, SYNC, {})
+        if not res.ok:
+            notes.append(f"main could not be brought into your branch ({res.error_type}): {res.output}")
+        if base is not None:
+            res = self._git(agent_id, task_id, MERGE, {"branch": base})
+            if not res.ok:
+                notes.append(f"{base}'s branch could not be merged into yours ({res.error_type}): {res.output}")
+        return "".join(f"\n\nNote: {note}" for note in notes)
+
+    def _hand_off(self, agent_id: str, task_id: str, subject: str, res: RunResult) -> str:
+        """Save the agent's work once its task ends. Returns a note for whoever delegated it."""
+        if not _keeps_work(res):
+            return f"\n\n{agent_id}'s changes from this task were not saved to its branch."
+        saved = self._save(agent_id, task_id, subject)
+        if not saved.ok:
+            return (f"\n\n{agent_id}'s work could not be saved to the team repository "
+                    f"({saved.error_type}): {saved.output}")
+        return (f"\n\n{agent_id}'s work is on its branch of the team repository; "
+                f'git_merge(branch="{agent_id}") brings it in.')
+
+    def _save(self, agent_id: str, task_id: str, subject: str) -> ToolResult:
+        """Commit everything in the agent's workspace and push it to the agent's branch."""
+        return self._git(agent_id, task_id, SUBMIT, {"message": _commit_message(task_id, subject)})
+
+    def _git(self, agent_id: str, task_id: str, name: str, args: dict) -> ToolResult:
+        # Run through execute_tool like any tool call, so the event log shows it under the task.
         try:
-            workspace = self._rt.create_sandbox(agent_id).workspace_dir
-            inbox = workspace / "inbox" / sender if sender else workspace / "inbox"
-            files = sorted(p.relative_to(workspace).as_posix() for p in inbox.rglob("*") if p.is_file())
-        except Exception:
-            log.exception("could not list the inbox of %s", agent_id)
-            return ""
-        return f"\n\nFiles {phrase}: {', '.join(files)}" if files else ""
+            return self._rt.execute_tool(agent_id, task_id, name, args)
+        except Exception as exc:  # the contract says execute_tool never raises; guard anyway
+            log.exception("%s for %s raised", name, agent_id)
+            return ToolResult(False, f"{name} raised {exc!r}", "internal_error", 0)
 
     # --- escalation -----------------------------------------------------------------------
 
@@ -474,7 +534,9 @@ def _delegate_schema(targets: list[tuple[str, Role]]) -> dict:
                 f"Hand work to teammates and wait until they finish. Teammates: {roster}. Several "
                 "assignments in one call run in parallel, each on a different teammate. They cannot "
                 "see your conversation, so each task must be self-contained: inputs, file names, "
-                "and what to hand back. Share input files with share_file first."
+                "and what to hand back. Your work so far is saved to your branch first, and each "
+                "teammate starts from main plus your branch, so the files you wrote reach them. "
+                "Their work is saved to their own branches; nobody needs to sync or submit."
             ),
             "parameters": {
                 "type": "object",
@@ -555,6 +617,23 @@ def _recent(messages: list[dict], limit: int) -> list[dict]:
         if message.get("role") == "assistant":  # its tool replies come after it, so none is orphaned
             return [brief, *steps[i:]]
     return [brief]
+
+
+def _keeps_work(res: RunResult) -> bool:
+    """Whether a task's changes go onto the agent's branch when the task ends: only if it finished.
+
+    A branch then only ever holds finished work, so QA never merges half-done code, and a
+    task given again starts from the last good state rather than from a broken attempt. The
+    retries inside one task need no save: they run in the same workspace. Changes left
+    unsaved stay in the workspace and go out with the agent's next finished task.
+    """
+    return res.ok
+
+
+def _commit_message(task_id: str, subject: str) -> str:
+    """One line for the team repository's log, e.g. `t-1.2: Write textstats/words.py ...`."""
+    first = next((line.strip() for line in subject.splitlines() if line.strip()), "work")
+    return _clip(f"{task_id}: {first}", 72)
 
 
 def _clip(text: str, limit: int = 500) -> str:

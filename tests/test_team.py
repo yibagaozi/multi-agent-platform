@@ -3,10 +3,13 @@ import time
 
 import pytest
 
-from orchestrator import ASK_HUMAN, ASK_PM, DELEGATE, NO_HUMAN, Team, software_team
+from orchestrator import ASK_HUMAN, ASK_PM, DELEGATE, NO_HUMAN, RunResult, Team, software_team
 from orchestrator.cli import handle
-from orchestrator.team import NO_RESULT_YET, _fork, _reaches, _recent
-from tests.fakes import ALL_TOOLS, FakeRuntime, call, ok, say
+from orchestrator.team import NO_RESULT_YET, _commit_message, _fork, _keeps_work, _reaches, _recent
+from tests.fakes import ALL_TOOLS, FakeRuntime, call, fail, ok, say
+
+AUTO = {"git_sync", "git_merge", "git_submit"}  # what the team runs on an agent's behalf
+SAVED = "dev-1's work is on its branch of the team repository; git_merge(branch=\"dev-1\") brings it in."
 
 
 def make(responses, tmp_path, scripts=None, results=None, **kw):
@@ -36,6 +39,15 @@ def tool_names(chat_call):
     return {t["function"]["name"] for t in chat_call["tools"]}
 
 
+def own_calls(rt):
+    """Tool calls the agents asked for, without the team's git bookkeeping."""
+    return [c for c in rt.tool_calls if c[0] not in AUTO]
+
+
+def git_log(rt):
+    return [(agent, task, name, args) for agent, task, name, args in rt.tool_log if name in AUTO]
+
+
 # --- roles and permissions ---------------------------------------------------------------
 
 
@@ -61,6 +73,9 @@ def test_each_role_sees_its_own_tools(tmp_path):
     assert {"web_search", DELEGATE, ASK_HUMAN} <= pm and not {"run_python", ASK_PM} & pm
     assert {"run_python", "run_tests", DELEGATE, ASK_PM} <= dev and not {ASK_HUMAN, "git_push"} & dev
     assert {"run_tests", "git_push", DELEGATE, ASK_PM} <= qa and ASK_HUMAN not in qa
+    # Code moves through the team repository: everyone merges, only the PM and QA publish main.
+    assert all({"git_merge", "git_submit"} <= tools and "share_file" not in tools for tools in (pm, dev, qa))
+    assert "git_publish" in pm and "git_publish" in qa and "git_publish" not in dev
 
 
 @pytest.mark.parametrize("bad, expected", [
@@ -423,6 +438,9 @@ def test_failed_subtask_is_retried_once_with_the_failure(tmp_path):
     assert team.assign("go").ok
     assert "A previous attempt failed (llm_error)" in last_message(rt, 2)
     assert task_events(rt)[0] == ("subtask", "t-1.1", "dev-1", True, None)
+    # The retry ran in the same workspace; the work is saved once, after it finished.
+    assert [t for a, t, name, _ in git_log(rt) if a == "dev-1" and name == "git_submit"] == ["t-1.1"]
+    assert last_message(rt, 3).endswith(SAVED)
 
 
 def test_subtask_that_keeps_failing_is_reported_to_the_delegator(tmp_path):
@@ -431,6 +449,18 @@ def test_subtask_that_keeps_failing_is_reported_to_the_delegator(tmp_path):
     assert team.assign("go").ok
     assert last_message(rt, 3).startswith("[runtime_error] dev-1 could not finish sub-task t-1.1 (llm_error)")
     assert task_events(rt) == [("subtask", "t-1.1", "dev-1", False, "llm_error"), ("goal", "t-1", "pm", True, None)]
+    # Unfinished work stays off the branch, so nobody merges it, and the delegator is told.
+    assert ("dev-1", "git_submit") not in {(a, name) for a, _, name, _ in git_log(rt)}
+    assert last_message(rt, 3).endswith("dev-1's changes from this task were not saved to its branch.")
+
+
+@pytest.mark.parametrize("stop", ["max_steps", "deadline", "stuck", "crash", "llm_error"])
+def test_only_finished_work_is_saved(stop):
+    def result(ok, reason):
+        return RunResult(ok, reason, "", 0, 0, {})
+
+    assert _keeps_work(result(True, "final_answer"))
+    assert not _keeps_work(result(False, stop))
 
 
 def test_crash_costs_one_task_not_the_session(tmp_path):
@@ -456,13 +486,13 @@ def test_approval_is_asked_from_inside_a_delegation(tmp_path):
     team.assign("ship it")
 
     assert asked == [("qa", "git_push")]
-    assert rt.tool_calls == [("git_push", {}, True)]
+    assert own_calls(rt) == [("git_push", {}, True)]
 
 
 def test_unattended_runs_decline_critical_actions(tmp_path):
     rt, team = make([call("git_push", call_id="p"), say("ok")], tmp_path)
     team.direct_message("qa", "push")
-    assert rt.tool_calls == []
+    assert own_calls(rt) == []
     assert "declined" in last_message(rt, 1) and "Unattended run" in last_message(rt, 1)
 
 
@@ -478,7 +508,7 @@ def test_broken_human_handler_counts_as_no(tmp_path):
 
     rt, team = make([call("git_push", call_id="p"), say("ok")], tmp_path, human=broken)
     assert team.direct_message("qa", "push").ok
-    assert rt.tool_calls == []
+    assert own_calls(rt) == []
 
 
 # --- chats -------------------------------------------------------------------------------
@@ -511,7 +541,7 @@ def test_delegation_traffic_shows_up_in_the_group(tmp_path):
     team.group_message("build fib")
 
     assert seen == [("human", "build fib"), ("pm", "@dev-1 write fib.py"),
-                    ("dev-1", "fib.py written"), ("pm", "All done.")]
+                    ("dev-1", f"fib.py written\n\n{SAVED}"), ("pm", "All done.")]
 
 
 def test_direct_messages_keep_the_agents_history(tmp_path):
@@ -534,19 +564,83 @@ def test_agent_remembers_delegated_work_in_private_chat(tmp_path):
     assert "Task from pm:\nwrite fib.py" in [m["content"] for m in rt.chat_calls[3]["messages"]]
 
 
-def test_qa_is_told_about_every_file_in_its_inbox(tmp_path):
-    rt, team = make([delegate(("qa", "put it together")), say("all tests pass"), say("done")], tmp_path)
-    qa_inbox = rt.create_sandbox("qa").workspace_dir / "inbox"
-    for path in ("dev-1/add.py", "dev-2/mul.py"):
-        (qa_inbox / path).parent.mkdir(parents=True, exist_ok=True)
-        (qa_inbox / path).write_text("code")
-    report = rt.create_sandbox("pm").workspace_dir / "inbox" / "qa" / "report.md"
-    report.parent.mkdir(parents=True)
-    report.write_text("report")
-    team.assign("go")
+# --- the team repository -----------------------------------------------------------------
 
-    assert last_message(rt, 1).endswith("Files in your inbox: inbox/dev-1/add.py, inbox/dev-2/mul.py")
-    assert last_message(rt, 2).endswith("Files shared back with you: inbox/qa/report.md")
+
+def test_every_task_starts_from_main_and_its_work_is_saved_to_the_agents_branch(tmp_path):
+    rt, team = make([delegate(("dev-1", "write fib.py\nwith tests")), say("fib.py written"), say("All done.")],
+                    tmp_path)
+    team.assign("Build fib")
+
+    assert git_log(rt) == [
+        ("pm", "t-1", "git_sync", {}),
+        ("pm", "t-1", "git_submit", {"message": "t-1: hand off to dev-1"}),  # so dev-1 can merge it
+        ("dev-1", "t-1.1", "git_sync", {}),
+        ("dev-1", "t-1.1", "git_merge", {"branch": "pm"}),  # it starts from what the PM handed over
+        ("dev-1", "t-1.1", "git_submit", {"message": "t-1.1: write fib.py"}),
+        ("pm", "t-1", "git_submit", {"message": "t-1: Build fib"}),
+    ]
+    assert last_message(rt, 2).endswith(SAVED)  # the delegator learns which branch to merge
+
+
+def test_parallel_developers_save_to_their_own_branches(tmp_path):
+    scripts = {"pm": [delegate(("dev-1", "words"), ("dev-2", "chars")), say("done")],
+               "dev-1": [say("words done")], "dev-2": [say("chars done")]}
+    rt, team = make([], tmp_path, scripts=scripts)
+    team.assign("Build textstats")
+
+    saves = {(agent, task) for agent, task, name, _ in git_log(rt) if name == "git_submit"}
+    assert saves == {("pm", "t-1"), ("dev-1", "t-1.1"), ("dev-2", "t-1.2")}
+    reply = calls_by(rt, "pm")[1]["messages"][-1]["content"]
+    assert 'git_merge(branch="dev-1")' in reply and 'git_merge(branch="dev-2")' in reply
+
+
+def test_a_goal_is_committed_under_the_humans_words(tmp_path):
+    rt, team = make([say("README added")], tmp_path)
+    team.group_message("@dev-1 add a README")
+    assert git_log(rt)[-1] == ("dev-1", "t-1", "git_submit", {"message": "t-1: @dev-1 add a README"})
+    assert team.group[-1] == ("dev-1", "README added")  # the human is not told about branches
+
+
+def test_an_agent_hears_when_main_could_not_be_brought_in(tmp_path):
+    conflict = fail("runtime_error", "Merge undone because of conflicts in: fib.py")
+    rt, team = make([say("ok")], tmp_path, results={"git_sync": conflict})
+    team.direct_message("dev-1", "add memoisation")
+
+    assert last_message(rt, 0) == ("add memoisation\n\nNote: main could not be brought into your branch "
+                                   "(runtime_error): Merge undone because of conflicts in: fib.py")
+
+
+def test_an_agent_hears_when_the_delegators_branch_could_not_be_merged(tmp_path):
+    conflict = fail("runtime_error", "Merge undone because of conflicts in: fib.py")
+    rt, team = make([delegate(("dev-1", "fix fib")), say("fixed"), say("done")], tmp_path,
+                    results={"git_merge": conflict})
+    team.assign("Fix fib")
+
+    assert last_message(rt, 1) == ("Task from pm:\nfix fib\n\nNote: pm's branch could not be merged into "
+                                   "yours (runtime_error): Merge undone because of conflicts in: fib.py")
+
+
+def test_the_delegator_hears_when_work_could_not_be_saved(tmp_path):
+    rt, team = make([delegate(("dev-1", "write fib.py")), say("fib.py written"), say("done")], tmp_path,
+                    results={"git_submit": fail("runtime_error", "push rejected")})
+    team.assign("Build fib")
+
+    reply = last_message(rt, 2)
+    assert reply.startswith("Your work could not be saved to your branch before they started")
+    assert reply.endswith("dev-1's work could not be saved to the team repository (runtime_error): push rejected")
+
+
+def test_a_runtime_without_the_git_tools_is_refused(tmp_path):
+    rt = FakeRuntime([], tools=[t for t in ALL_TOOLS if t != "git_submit"], root=tmp_path)
+    with pytest.raises(ValueError, match="git_submit"):
+        Team(rt)
+
+
+def test_commit_messages_are_one_short_line():
+    assert _commit_message("t-1.2", "\n  Write words.py\nwith tests") == "t-1.2: Write words.py"
+    assert len(_commit_message("t-1", "x" * 200)) == 73  # 72 and an ellipsis
+    assert _commit_message("t-1", "  ") == "t-1: work"
 
 
 # --- sessions ----------------------------------------------------------------------------

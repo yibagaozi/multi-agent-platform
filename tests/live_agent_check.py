@@ -5,17 +5,18 @@ Needs LLM_API_KEY (plus LLM_BASE_URL / LLM_MODEL when not B's defaults). From th
     python -m tests.live_agent_check "a task"   run one task, answering the agent in the terminal
     python -m tests.live_agent_check --team     give the whole team a goal (optionally pass one)
 
-Single-agent scenarios leave git tools out on purpose (see the git_push note for module B);
-team runs decline every critical action.
+Sandboxes are module B's: Docker containers by default, plain folders with SANDBOX_MODE=local.
+Team runs decline every critical action and finish by showing the team repository.
 """
 
 import json
+import subprocess
 import sys
 import time
 
 import runtime
 from orchestrator import Agent, AgentSpec, HumanRequest, RunResult, Team, auto_human
-from runtime import config
+from runtime import config, sandbox
 
 TEAM_GOAL = (
     "Build a small Python package `textstats` with two functions in separate modules: "
@@ -127,12 +128,16 @@ def run_team(goal: str) -> RunResult:
     subs = [e for e in tasks if e["name"] == "subtask"]
     if subs:
         print(f"  sub-task completion: {sum(e['ok'] for e in subs)}/{len(subs)}")
-    for agent_id in team.members:
-        workspace = runtime.create_sandbox(agent_id).workspace_dir
-        files = sorted(p.relative_to(workspace).as_posix() for p in workspace.rglob("*")
-                       if p.is_file() and not {".pytest_cache", "__pycache__", ".git"} & set(p.parts))
-        print(f"  {agent_id} workspace: {files}")
+    print(f"\n== team repository ({config.SANDBOX_MODE} sandboxes)")
+    print(team_git("log", "--all", "--graph", "--format=%h %an: %s"))
+    print(f"  files on main: {team_git('ls-tree', '-r', '--name-only', 'main').split()}")
     return res
+
+
+def team_git(*args: str) -> str:
+    done = subprocess.run(["git", "--git-dir", str(sandbox.team_repo()), *args],
+                          capture_output=True, text=True)
+    return (done.stdout or done.stderr).rstrip()
 
 
 def main() -> None:

@@ -9,8 +9,10 @@ from types import SimpleNamespace
 from orchestrator.contracts import LLMResponse, ToolResult
 
 CRITICAL = {"delete_file", "git_push"}
+# Module B's tools, in its order.
 ALL_TOOLS = ("web_search", "web_fetch", "read_file", "write_file", "update_file", "delete_file",
-             "list_dir", "run_python", "run_tests", "git_commit", "git_push", "share_file")
+             "list_dir", "run_python", "run_tests", "git_sync", "git_submit", "git_merge",
+             "git_publish", "git_commit", "git_push", "share_file")
 
 
 def say(text: str) -> LLMResponse:
@@ -52,6 +54,7 @@ class FakeRuntime:
         self._results = results or {}  # tool name -> ToolResult | callable(args) -> ToolResult
         self.chat_calls: list[dict] = []
         self.tool_calls: list[tuple[str, dict, bool]] = []
+        self.tool_log: list[tuple[str, str, str, dict]] = []  # (agent_id, task_id, name, args)
 
     def list_tools(self):
         return self._tools
@@ -67,6 +70,7 @@ class FakeRuntime:
 
     def execute_tool(self, agent_id, task_id, name, args, timeout_s=60, approved=False):
         self.tool_calls.append((name, args, approved))
+        self.tool_log.append((agent_id, task_id, name, args))
         if name in CRITICAL and not approved:
             return fail("needs_approval", "")
         result = self._results.get(name, ok(f"{name} ok"))
