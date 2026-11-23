@@ -13,8 +13,8 @@ from .events import log_event
 from .schema import LLMResponse
 
 # Retry rate limits, transient server errors and failed connections with backoff. A request
-# that stalls or is dropped before any reply gets one more try. Nothing is retried once the
-# reply has started, so no output is ever duplicated.
+# that stalls or is dropped before any reply gets one more try here, and chat() asks once
+# more when a reply breaks off midway.
 _retry = Retry(total=3, read=1, backoff_factor=2, allowed_methods=["POST"],
                status_forcelist=[429, 500, 502, 503])
 _session = requests.Session()
@@ -35,21 +35,29 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
         body["tools"] = [{"type": "function", "function": t["function"]} for t in tools]
 
     log = partial(log_event, "llm", config.LLM_MODEL, agent_id, task_id, time.time())
-    response = None
     try:
-        response = _session.post(
-            f"{config.LLM_BASE_URL}/chat/completions", json=body, stream=True,
-            headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
-            timeout=config.LLM_TIMEOUT_S,
-        )
-        response.raise_for_status()
-        message, usage, finish = _collect(response)
+        for attempt in range(2):
+            response = _session.post(
+                f"{config.LLM_BASE_URL}/chat/completions", json=body, stream=True,
+                headers={"Authorization": f"Bearer {config.LLM_API_KEY}"},
+                timeout=config.LLM_TIMEOUT_S,
+            )
+            try:
+                response.raise_for_status()
+                message, usage, finish = _collect(response)
+                break
+            except requests.HTTPError:
+                raise
+            except requests.RequestException:
+                # A reply that broke off midway was not handed back yet, so asking again cannot
+                # duplicate output.
+                if attempt:
+                    raise
+            finally:
+                response.close()
     except requests.RequestException as exc:
         log(ok=False, error_type="network_error", output=exc)
         raise
-    finally:
-        if response is not None:
-            response.close()
 
     usage = {key: usage.get(key, 0) for key in ("prompt_tokens", "completion_tokens")}
     calls = [

@@ -5,7 +5,8 @@ from ..executor import Context, tool
 
 @tool
 def run_python(ctx: Context, path: str = "", code: str = "", args: list = ()) -> str:
-    """Run a Python script given by path, or a snippet given as code."""
+    """Run a Python script by path, or a snippet as code. The sandbox is offline with Python 3
+    and pytest only: pip install fails and there is no Node.js."""
     target = [ctx.relative(path)] if path else ["-c", code]
     return ctx.run(ctx.python, *target, *args)
 

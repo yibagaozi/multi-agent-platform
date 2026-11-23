@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import requests
 
 import runtime
 from runtime import config, llm
@@ -245,6 +246,29 @@ def test_cut_off_reply_reports_its_finish_reason(monkeypatch):
     response = runtime.chat([{"role": "user", "content": "hi"}])
     assert response.content is None and response.tool_calls == []
     assert response.finish_reason == "length"
+
+
+def test_reply_that_breaks_off_midway_is_asked_once_more(monkeypatch):
+    attempts = []
+
+    class Response:
+        def raise_for_status(self): pass
+        def close(self): pass
+        def iter_lines(self, decode_unicode):
+            yield 'data: {"choices":[{"delta":{"content":"par"}}]}'
+            if len(attempts) < limit:
+                raise requests.ConnectionError("Read timed out.")
+            yield 'data: {"choices":[{"delta":{"content":"tial"}}]}'
+            yield "data: [DONE]"
+
+    monkeypatch.setattr(llm._session, "post", lambda url, **kw: attempts.append(1) or Response())
+    limit = 2
+    assert runtime.chat([{"role": "user", "content": "hi"}]).content == "partial"
+    attempts.clear()
+    limit = 3
+    with pytest.raises(requests.ConnectionError):
+        runtime.chat([{"role": "user", "content": "hi"}])
+    assert len(attempts) == 2
 
 
 def test_malformed_arguments_come_back_as_the_raw_string(monkeypatch):
