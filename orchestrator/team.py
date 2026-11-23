@@ -63,6 +63,9 @@ DELEGATE = "delegate"
 ASK_PM = "ask_pm"
 # Module B's tools the team runs on an agent's behalf.
 SYNC, MERGE, SUBMIT = "git_sync", "git_merge", "git_submit"
+# Stop reasons a sub-task is run again for, and those whose unfinished work is still saved.
+RETRYABLE = frozenset({"llm_error"})
+OUT_OF_BUDGET = frozenset({"deadline", "max_steps"})
 
 HumanHandler = Callable[[str, HumanRequest], dict]  # (agent_id, request) -> {"approved", "answer"}
 Listener = Callable[[str, str], None]  # (speaker, text), for showing the conversation live
@@ -257,10 +260,12 @@ class Team:
             prompt = text + self._sync(agent_id, task_id, base)
             for _ in range(attempts):
                 res = self._attempt(member, task_id, prompt)
-                if res.ok:
+                # Only a failed model call is worth a fresh start. Out of time, out of steps
+                # or stuck would end the same way again.
+                if res.ok or res.stop_reason not in RETRYABLE:
                     break
                 prompt = (f"{text}\n\nA previous attempt failed ({res.stop_reason}): {res.output}\n"
-                          "Try a different approach.")
+                          "Your workspace still holds its files, so continue from them.")
             # Still claimed, so no other task is writing to this workspace while it is saved.
             handoff = self._hand_off(agent_id, task_id, subject or text, res)
         finally:
@@ -452,6 +457,10 @@ class Team:
         if not saved.ok:
             return (f"\n\n{agent_id}'s work could not be saved to the team repository "
                     f"({saved.error_type}): {saved.output}")
+        if not res.ok:
+            return (f"\n\n{agent_id} ran out of {'time' if res.stop_reason == 'deadline' else 'steps'} "
+                    f"before finishing. Its unfinished work is on its branch; check it before "
+                    f'git_merge(branch="{agent_id}").')
         return (f"\n\n{agent_id}'s work is on its branch of the team repository; "
                 f'git_merge(branch="{agent_id}") brings it in.')
 
@@ -550,7 +559,10 @@ def _delegate_schema(targets: list[tuple[str, Role]]) -> dict:
                 "see your conversation, so each task must be self-contained: inputs, file names, "
                 "and what to hand back. Your work so far is saved to your branch first, and each "
                 "teammate starts from main plus your branch, so the files you wrote reach them. "
-                "Their work is saved to their own branches; nobody needs to sync or submit."
+                "Their work is saved to their own branches; nobody needs to sync or submit. "
+                "You wait for the slowest one, so hand out the work as soon as the plan is clear "
+                "instead of doing it yourself first, put every piece that can run at once in one "
+                "call, and keep each task to what the goal needs."
             ),
             "parameters": {
                 "type": "object",
@@ -634,14 +646,15 @@ def _recent(messages: list[dict], limit: int) -> list[dict]:
 
 
 def _keeps_work(res: RunResult) -> bool:
-    """Whether a task's changes go onto the agent's branch when the task ends: only if it finished.
+    """Whether a task's changes go onto the agent's branch when the task ends.
 
-    A branch then only ever holds finished work, so QA never merges half-done code, and a
-    task given again starts from the last good state rather than from a broken attempt. The
-    retries inside one task need no save: they run in the same workspace. Changes left
-    unsaved stay in the workspace and go out with the agent's next finished task.
+    Finished work is saved. So is work that ran out of time or steps: it is usually most of
+    the task, and the delegator is told it is unfinished. A crashed, stuck or failed run is
+    not saved, so nobody merges a broken attempt. The retries inside one task need no save:
+    they run in the same workspace. Changes left unsaved stay in the workspace and go out
+    with the agent's next saved task.
     """
-    return res.ok
+    return res.ok or res.stop_reason in OUT_OF_BUDGET
 
 
 def _commit_message(task_id: str, subject: str) -> str:

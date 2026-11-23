@@ -27,6 +27,8 @@ class LLMResponse:
     tool_calls: list[dict]
     usage: dict
     duration_ms: int
+    # "length" when the reply hit LLM_MAX_TOKENS and was cut off.
+    finish_reason: str | None = None
 
 
 class ToolError(Exception):

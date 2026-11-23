@@ -25,6 +25,7 @@ class LLMResponse:
     tool_calls: list[dict] = field(default_factory=list)  # [{"id", "name", "args"}]
     usage: dict = field(default_factory=dict)  # {"prompt_tokens", "completion_tokens"}
     duration_ms: int = 0
+    finish_reason: str | None = None  # "length" when the reply was cut off at the token limit
 
 
 class RuntimeAPI(Protocol):

@@ -49,6 +49,11 @@ ASK_HUMAN_DESCRIPTION = (
     "specific question, and offer options when there are any."
 )
 
+CUT_OFF_NOTICE = (
+    "Your last reply was empty or cut off at the length limit, so nothing was done. Reply "
+    "again, briefly: call a tool, or give a short final answer. Write a long file in parts."
+)
+
 ASK_HUMAN_SCHEMA = {
     "type": "function",
     "function": {
@@ -309,6 +314,16 @@ class Agent:
                 return self._finish(state, start, False, "llm_error", f"Model call failed: {exc!r}")
 
             _add_usage(state.usage, resp.usage)
+            finish = getattr(resp, "finish_reason", None)  # runtimes without it never report a cut
+            if not resp.tool_calls and (not resp.content or finish == "length"):
+                # An empty or cut-off reply is not an answer. Ask once for a short one, then stop.
+                self._trace(state, "model_response", message=_assistant_message(resp),
+                            usage=resp.usage, finish_reason=finish)
+                if state.messages[-1].get("content") == CUT_OFF_NOTICE:
+                    return self._finish(state, start, False, "llm_error",
+                                        state.last_text or "The model's replies were empty or cut off.")
+                state.messages.append({"role": "user", "content": CUT_OFF_NOTICE})
+                continue
             state.messages.append(_assistant_message(resp))
             self._trace(state, "model_response", message=state.messages[-1], usage=resp.usage)
             if resp.content:

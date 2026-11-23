@@ -29,7 +29,7 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
     # Streaming keeps a long reply alive, since the timeout only applies between chunks.
     body = {"model": config.LLM_MODEL, "messages": messages, "temperature": temperature,
             "max_tokens": config.LLM_MAX_TOKENS, "stream": True,
-            "stream_options": {"include_usage": True}}
+            "stream_options": {"include_usage": True}, **config.LLM_EXTRA_BODY}
     if tools:
         # Send only the standard fields and leave out the critical flag.
         body["tools"] = [{"type": "function", "function": t["function"]} for t in tools]
@@ -43,7 +43,7 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
             timeout=config.LLM_TIMEOUT_S,
         )
         response.raise_for_status()
-        message, usage = _collect(response)
+        message, usage, finish = _collect(response)
     except requests.RequestException as exc:
         log(ok=False, error_type="network_error", output=exc)
         raise
@@ -57,13 +57,14 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
          "args": _arguments(call["function"]["arguments"])}
         for call in message.get("tool_calls", [])
     ]
-    event = log(output=message.get("content") or calls, tokens=usage)
-    return LLMResponse(message, message.get("content"), calls, usage, event["duration_ms"])
+    event = log(output=message.get("content") or calls or f"[empty reply, finish_reason={finish}]",
+                tokens=usage)
+    return LLMResponse(message, message.get("content"), calls, usage, event["duration_ms"], finish)
 
 
-def _collect(response: requests.Response) -> tuple[dict, dict]:
-    """Rebuild one assistant message and its token usage from a streamed reply."""
-    content, calls, usage, thinking = "", {}, {}, {}
+def _collect(response: requests.Response) -> tuple[dict, dict, str | None]:
+    """Rebuild one assistant message, its token usage and why it ended from a streamed reply."""
+    content, calls, usage, thinking, finish = "", {}, {}, {}, None
     # The stream declares no charset, and requests would then decode it as Latin-1.
     response.encoding = "utf-8"
     for line in response.iter_lines(decode_unicode=True):
@@ -76,7 +77,8 @@ def _collect(response: requests.Response) -> tuple[dict, dict]:
         usage = chunk.get("usage") or usage
         # The last chunk carries only the usage and has no choices.
         for choice in chunk.get("choices", []):
-            delta = choice["delta"]
+            finish = choice.get("finish_reason") or finish
+            delta = choice.get("delta") or {}
             content += delta.get("content") or ""
             # Keep the model's reasoning as the server named it, like a non-streamed reply would.
             for key in ("reasoning_content", "reasoning"):
@@ -93,7 +95,7 @@ def _collect(response: requests.Response) -> tuple[dict, dict]:
     message = {"role": "assistant", "content": content or None, **thinking}
     if calls:
         message["tool_calls"] = list(calls.values())
-    return message, usage
+    return message, usage, finish
 
 
 def _arguments(raw: str):

@@ -1,5 +1,6 @@
 """Settings read from environment variables."""
 
+import json
 import os
 from pathlib import Path
 
@@ -25,6 +26,9 @@ LLM_MODEL = _env("LLM_MODEL", "HKGAI_MODEL_NAME", default="t2_hkgai-v3_fp8_1m_e7
 LLM_TIMEOUT_S = int(os.getenv("LLM_TIMEOUT_S", "60"))
 # Cap on generated tokens per reply, so a reply that never stops still ends in time.
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "8192"))
+# Extra JSON fields for every chat request, such as a provider's switch for reasoning:
+# {"thinking": {"type": "disabled"}} on DeepSeek, or {"reasoning_effort": "low"}.
+LLM_EXTRA_BODY = json.loads(os.getenv("LLM_EXTRA_BODY") or "{}")
 # Requests on Windows also discovers registry proxies. Disable only for the model
 # client when the course API is reachable directly but the local proxy is unstable.
 LLM_TRUST_ENV = os.getenv("LLM_TRUST_ENV", "true").lower() in {"1", "true", "yes", "on"}

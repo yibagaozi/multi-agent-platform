@@ -103,7 +103,10 @@ def execute_tool(agent_id: str, task_id: str, name: str, args: dict,
     try:
         output, error = _call(agent_id, name, args, timeout_s, approved), None
     except Exception as exc:
-        output, error = str(exc), _error_type(exc)
+        # Show workspace paths as the agent writes them, not as host paths it cannot use.
+        workspace = str(config.SANDBOX_ROOT / agent_id / "workspace")
+        output = str(exc).replace(workspace + os.sep, "").replace(workspace, ".")
+        error = _error_type(exc)
     event = log_event("tool", name, agent_id, task_id, start, error is None, error, args, output)
     return ToolResult(error is None, _clip(output), error, event["duration_ms"])
 
