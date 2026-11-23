@@ -454,13 +454,25 @@ def test_subtask_that_keeps_failing_is_reported_to_the_delegator(tmp_path):
     assert last_message(rt, 3).endswith("dev-1's changes from this task were not saved to its branch.")
 
 
-@pytest.mark.parametrize("stop", ["max_steps", "deadline", "stuck", "crash", "llm_error"])
-def test_only_finished_work_is_saved(stop):
+@pytest.mark.parametrize("stop, kept", [("max_steps", True), ("deadline", True), ("stuck", False),
+                                        ("crash", False), ("llm_error", False)])
+def test_finished_or_out_of_budget_work_is_saved(stop, kept):
     def result(ok, reason):
         return RunResult(ok, reason, "", 0, 0, {})
 
     assert _keeps_work(result(True, "final_answer"))
-    assert not _keeps_work(result(False, stop))
+    assert _keeps_work(result(False, stop)) == kept
+
+
+def test_subtask_out_of_steps_is_saved_and_not_retried(tmp_path):
+    rt, team = make([delegate(("dev-1", "a")), call("read_file", {"path": "x"}), say("reporting")],
+                    tmp_path, spec_overrides={"max_steps": 1})
+    team.members["pm"].agent.spec.max_steps = 5
+    team.assign("go")
+    assert task_events(rt)[0] == ("subtask", "t-1.1", "dev-1", False, "max_steps")
+    assert len(calls_by(rt, "dev-1")) == 1  # no second attempt
+    assert [t for a, t, name, _ in git_log(rt) if a == "dev-1" and name == "git_submit"] == ["t-1.1"]
+    assert "dev-1 ran out of steps before finishing" in last_message(rt, 2)
 
 
 def test_crash_costs_one_task_not_the_session(tmp_path):

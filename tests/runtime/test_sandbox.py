@@ -177,7 +177,9 @@ def test_code_in_a_container_cannot_read_host_files(mode, tmp_path):
 def test_code_in_a_container_has_no_network(mode):
     if mode != "docker":
         pytest.skip("Only containers cut the network")
-    assert call("dev-1", "run_python", code="import os; print(os.listdir('/sys/class/net'))").output.strip() == "['lo']"
+    # Without network the routing table is empty. Some kernels still list idle tunnel devices.
+    routes = call("dev-1", "run_python", code="print(open('/proc/net/route').read().splitlines()[1:])")
+    assert routes.output.strip() == "[]"
     code = "import socket; socket.create_connection(('1.1.1.1', 80), timeout=3)"
     assert call("dev-1", "run_python", code=code).error_type == "runtime_error"
 

@@ -30,6 +30,27 @@ def test_file_roundtrip():
     assert run("list_dir").output == "notes/"
 
 
+def test_long_file_is_read_in_whole_line_parts():
+    lines = [f"line {i:04d} " + "x" * 80 + "\n" for i in range(1, 301)]
+    assert run("write_file", path="big.py", content="".join(lines)).ok
+    parts, start = [], 1
+    while True:
+        output = run("read_file", path="big.py", start_line=start).output
+        assert len(output) <= config.OUTPUT_LIMIT and "characters omitted" not in output
+        body, _, note = output.partition("\n[Lines ")
+        parts.append(body)
+        if not note:
+            break
+        start = int(note.split("start_line=")[1].split(" ")[0])
+    assert "".join(parts) == "".join(lines) and len(parts) > 1
+
+
+def test_errors_show_workspace_paths_not_host_paths():
+    result = run("list_dir", path="missing/dir")
+    assert result.error_type == "not_found" and "'missing/dir'" in result.output
+    assert str(config.SANDBOX_ROOT) not in result.output
+
+
 @pytest.mark.parametrize("name, args, expected", [
     ("read_file", {"path": "missing.md"}, "not_found"),
     ("read_file", {"path": "../../secret.txt"}, "permission_denied"),
@@ -158,7 +179,7 @@ def test_chat_rebuilds_streamed_tool_calls(monkeypatch):
     assert response.usage == {"prompt_tokens": 10, "completion_tokens": 5}
     assert sent["json"]["stream"] and sent["json"]["max_tokens"] == config.LLM_MAX_TOKENS
     assert all("critical" not in t for t in sent["json"]["tools"])
-    assert sent["closed"]
+    assert sent["closed"] and response.finish_reason is None
 
 
 @pytest.mark.parametrize("end_marker", ["data: [DONE]", "data:[DONE]", "data: [DONE]   "])
@@ -170,8 +191,60 @@ def test_stream_stops_at_done_without_waiting_for_server_disconnect(end_marker):
             yield end_marker
             raise RuntimeError("Stream was read after its logical end")
 
-    message, usage = llm._collect(KeptOpenResponse())
+    message, usage, _ = llm._collect(KeptOpenResponse())
     assert message["content"] == "OK" and usage["completion_tokens"] == 1
+
+
+def test_extra_body_fields_reach_the_request(monkeypatch):
+    monkeypatch.setattr(config, "LLM_EXTRA_BODY", {"thinking": {"type": "disabled"}})
+    sent = fake_stream(monkeypatch, STREAM)
+    runtime.chat([{"role": "user", "content": "hi"}])
+    assert sent["json"]["thinking"] == {"type": "disabled"} and sent["json"]["stream"]
+
+
+def test_search_goes_through_the_system_proxy(monkeypatch):
+    from runtime.tools import web
+    used = {}
+
+    class FakeDDGS:
+        def __init__(self, proxy=None, timeout=None):
+            used["proxy"] = proxy
+
+        def text(self, query, max_results):
+            return [{"title": "t", "href": "https://a.b", "body": query}]
+
+    monkeypatch.setattr(web, "DDGS", FakeDDGS)
+    monkeypatch.delenv("DDGS_PROXY", raising=False)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
+    assert run("web_search", query="news").output == "t\nhttps://a.b\nnews"
+    assert used["proxy"] == "http://127.0.0.1:7890"
+
+
+@pytest.mark.parametrize("error, ok, expected", [
+    ("No results found.", True, "No results. Try fewer or more general words."),
+    ("ConnectError: No route to host", False, "ConnectError: No route to host"),
+])
+def test_empty_search_is_not_a_network_error(monkeypatch, error, ok, expected):
+    from ddgs.exceptions import DDGSException
+    from runtime.tools import web
+
+    class FakeDDGS:
+        def __init__(self, proxy=None, timeout=None): pass
+        def text(self, query, max_results): raise DDGSException(error)
+
+    monkeypatch.setattr(web, "DDGS", FakeDDGS)
+    result = run("web_search", query="news")
+    assert result.ok == ok and result.output == expected
+    assert result.error_type == (None if ok else "network_error")
+
+
+def test_cut_off_reply_reports_its_finish_reason(monkeypatch):
+    fake_stream(monkeypatch, [{"choices": [{"delta": {}, "finish_reason": "length"}]},
+                              {"choices": [], "usage": {"completion_tokens": 8192}}])
+    response = runtime.chat([{"role": "user", "content": "hi"}])
+    assert response.content is None and response.tool_calls == []
+    assert response.finish_reason == "length"
 
 
 def test_malformed_arguments_come_back_as_the_raw_string(monkeypatch):

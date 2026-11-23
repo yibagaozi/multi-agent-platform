@@ -89,6 +89,29 @@ def test_chat_exception_ends_run_instead_of_raising():
     assert res.steps == 2
 
 
+def test_empty_reply_gets_one_notice_then_the_answer():
+    rt = FakeRuntime([say(""), say("done")])
+    res = make(rt).run("t-1", "go")
+
+    assert res.ok and res.output == "done" and res.steps == 2
+    assert rt.chat_calls[1]["messages"][-1]["content"] == agent_mod.CUT_OFF_NOTICE
+    assert all(m["role"] != "assistant" or m["content"] for m in res.new_messages)
+
+
+def test_reply_cut_at_the_length_limit_is_not_an_answer():
+    cut = say("Here is the full report, part one")
+    cut.finish_reason = "length"
+    res = make(FakeRuntime([cut, say("short report")])).run("t-1", "go")
+
+    assert res.ok and res.output == "short report"
+
+
+def test_two_empty_replies_in_a_row_end_the_run():
+    res = make(FakeRuntime([say(""), say("")])).run("t-1", "go")
+
+    assert not res.ok and res.stop_reason == "llm_error" and res.steps == 2
+
+
 def test_execute_tool_exception_becomes_internal_error():
     def explode(args):
         raise OSError("disk gone")
