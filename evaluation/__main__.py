@@ -25,6 +25,8 @@ def main(argv=None):
         command.add_argument("--consolidate", choices=["on", "off"], default="on")
         if name == "run":
             command.add_argument("--memory", choices=["on", "off"], default="on")
+            command.add_argument("--parallel", action="store_true",
+                                 help="Run all scenarios at once; needs --human unattended")
     reporter = commands.add_parser("report")
     reporter.add_argument("--run-dir", required=True)
     args = vars(parser.parse_args(argv))

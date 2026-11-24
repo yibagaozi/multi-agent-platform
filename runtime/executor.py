@@ -19,6 +19,8 @@ from .schema import ToolError, ToolResult
 TOOLS: dict[str, Callable] = {}
 
 # JSON schema for each supported parameter annotation.
+CONTAINER_WORKSPACE = "/workspace"  # where sandbox.py mounts the workspace
+
 PARAM_TYPES = {
     str: {"type": "string"},
     int: {"type": "integer"},
@@ -45,9 +47,13 @@ class Context:
 
     def path(self, relative: str) -> Path:
         """Resolve a path and refuse anything outside the workspace."""
+        # Code in the container sees the workspace as /workspace, so accept that form too.
+        if relative == CONTAINER_WORKSPACE or relative.startswith(CONTAINER_WORKSPACE + "/"):
+            relative = relative[len(CONTAINER_WORKSPACE):].lstrip("/") or "."
         target = (self.workspace / relative).resolve()
         if not target.is_relative_to(self.workspace):
-            raise ToolError("permission_denied", f"Path is outside the workspace: {relative}")
+            raise ToolError("permission_denied", f"Path is outside the workspace: {relative}. "
+                                                 "Use a path relative to it, such as notes.md.")
         return target
 
     def relative(self, path: str) -> str:

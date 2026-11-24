@@ -23,11 +23,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 def run_suite(suite_path: str | Path, *, out: str | Path = ".evaluation/runs",
               memory_root: str | Path = ".evaluation/memory", human="interactive",
               memory="on", mode="live", sandbox="docker", judge="on", consolidate="on",
-              workspace_root: str | Path | None = None, env_file: str | Path | None = None) -> Path:
+              workspace_root: str | Path | None = None, env_file: str | Path | None = None,
+              parallel: bool = False) -> Path:
     suite = load_suite(suite_path)
     environment = read_env_file(env_file) if env_file else {}
     if mode == "offline" and sandbox != "local":
         raise ValueError("Offline regression requires --sandbox local")
+    if parallel and human == "interactive":
+        raise ValueError("Parallel scenarios need --human unattended: they cannot share one terminal")
     run_id = "run-" + uuid.uuid4().hex[:16]
     directory = Path(out).resolve() / run_id
     directory.mkdir(parents=True, exist_ok=False)
@@ -44,6 +47,7 @@ def run_suite(suite_path: str | Path, *, out: str | Path = ".evaluation/runs",
                 "scenario_ids": [s["id"] for s in suite["scenarios"]]}
     write_json(directory / "run.json", settings)
     write_json(directory / "suite.json", suite)
+    running = []  # parallel workers, waited for after all have started
     for scene in suite["scenarios"]:
         scene_dir = directory / "scenarios" / scene["id"]
         scene_dir.mkdir(parents=True)
@@ -65,6 +69,10 @@ def run_suite(suite_path: str | Path, *, out: str | Path = ".evaluation/runs",
             env[f"GIT_CONFIG_VALUE_{count}"] = "true"
             env["GIT_CONFIG_COUNT"] = str(count + 1)
         command = [sys.executable, "-m", "evaluation.worker", "--job", str(job_path)]
+        if parallel:
+            # Each worker has its own sandbox root, containers and logs, so scenarios can overlap.
+            running.append((scene, scene_dir, subprocess.Popen(command, cwd=PROJECT_ROOT, env=env)))
+            continue
         try:
             # Inherit stdin/stdout: parallel requests are serialized by Team's human lock.
             finished = subprocess.run(command, cwd=PROJECT_ROOT, env=env)
@@ -81,6 +89,14 @@ def run_suite(suite_path: str | Path, *, out: str | Path = ".evaluation/runs",
         except OSError as exc:
             reason = str(exc)
         _missing_result(scene_dir, scene, reason)
+    try:
+        for scene, scene_dir, worker in running:
+            _missing_result(scene_dir, scene, f"Worker exited with code {worker.wait()}")
+    except KeyboardInterrupt:
+        for scene, scene_dir, worker in running:
+            worker.terminate()
+            worker.wait()
+            _missing_result(scene_dir, scene, "Worker interrupted by user")
     settings["finished_at"] = datetime.now(timezone.utc).isoformat()
     write_json(directory / "run.json", settings)
     snapshot_memory(memory_root, directory / "final_memory")

@@ -562,7 +562,8 @@ def _delegate_schema(targets: list[tuple[str, Role]]) -> dict:
                 "Their work is saved to their own branches; nobody needs to sync or submit. "
                 "You wait for the slowest one, so hand out the work as soon as the plan is clear "
                 "instead of doing it yourself first, put every piece that can run at once in one "
-                "call, and keep each task to what the goal needs."
+                "call, and keep each task to what the goal needs. Work that needs another task's "
+                "result, such as testing code that is still being written, goes in a later call."
             ),
             "parameters": {
                 "type": "object",

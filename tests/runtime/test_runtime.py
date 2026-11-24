@@ -46,6 +46,14 @@ def test_long_file_is_read_in_whole_line_parts():
     assert "".join(parts) == "".join(lines) and len(parts) > 1
 
 
+def test_container_paths_reach_the_workspace_and_root_paths_get_a_hint():
+    assert run("write_file", path="/workspace/notes/a.md", content="hi").ok
+    assert run("read_file", path="notes/a.md").output == "hi"
+    assert run("list_dir", path="/workspace").output == "notes/"
+    denied = run("read_file", path="/BRIEF.md")
+    assert denied.error_type == "permission_denied" and "relative to it" in denied.output
+
+
 def test_errors_show_workspace_paths_not_host_paths():
     result = run("list_dir", path="missing/dir")
     assert result.error_type == "not_found" and "'missing/dir'" in result.output

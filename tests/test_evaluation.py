@@ -139,6 +139,23 @@ def test_offline_cli_preserves_context_artifacts_and_isolates_scenarios(tmp_path
     assert (directory / "report.md").exists()
 
 
+def test_parallel_scenarios_finish_like_sequential_ones(tmp_path):
+    suite = load_suite(EXAMPLE)
+    other = copy.deepcopy(suite["scenarios"][0])
+    other["id"] = "second-scene"
+    suite["scenarios"].append(other)
+    suite_file = tmp_path / "suite.json"
+    suite_file.write_text(json.dumps(suite), encoding="utf-8")
+    options = dict(out=tmp_path / "runs", memory_root=tmp_path / "memory", mode="offline",
+                   sandbox="local", judge="off", consolidate="off")
+    directory = run_suite(suite_file, human="unattended", parallel=True, **options)
+    report = generate_report(directory)
+    assert report["summary"]["goal"]["confirmed_completed"] == 4
+    assert (directory / "scenarios/second-scene/artifacts/second/lead/notes.txt").read_text() == "first task\nsecond task"
+    with pytest.raises(ValueError):
+        run_suite(suite_file, human="interactive", parallel=True, **options)
+
+
 def test_model_error_does_not_abort_next_task_and_claimed_success_fails_check(tmp_path):
     suite = load_suite(EXAMPLE)
     scene = suite["scenarios"][0]

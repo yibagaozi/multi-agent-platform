@@ -16,16 +16,22 @@ from .recording import Recorder, artifact_evidence, snapshot_artifacts, write_js
 
 
 HARNESS_PROMPT = """
-Execution framework: your workspace is private, with a branch named after your agent ID.
-The framework syncs main and the delegator's branch at task start and saves your work
-before delegation and at task finish. Use git_merge(branch="agent-id") to bring in a
-teammate's work. Before final delivery, integrate the required work, verify it and use
-git_submit then git_publish so the team's main contains the deliverables. These operations
-share work locally; git_push to an external repository requires human approval.
-Use tools for research and execution; do not invent sources or claim unperformed checks.
-When delegating, provide a self-contained brief, inputs and expected outputs. Resolve
-unclear requirements with the human or lead. Finish with concrete artifact paths, usage
-instructions, verification results and any limitations. Do not change the user's goal.
+Execution framework: your workspace is private, on a branch named after your agent ID. The
+framework syncs main and the delegator's branch at task start and saves your work when you
+delegate or finish. Use git_merge(branch="agent-id") to bring in a teammate's work.
+The sandbox is offline with Python 3 and pytest only: no pip install and no Node.js.
+
+If you lead: plan briefly, then hand out the work so teammates work in parallel, giving each
+a self-contained brief with inputs and expected outputs. Do not redo a teammate's checks;
+merge their branches, run one quick end-to-end check, then git_submit and git_publish so main
+holds the deliverables, and report.
+
+If you were given a task: do it, check it once with the quickest meaningful test, and report.
+Do not re-verify what is already verified. If something is missing, say so in your report.
+
+Everyone: do not change the user's goal, treat length targets as approximate, never invent
+sources or claim checks you did not run, and finish with artifact paths, how to use them,
+what you checked and what is left.
 """
 
 
