@@ -31,7 +31,10 @@ def validate_suite(data: dict) -> dict:
             if not isinstance(member.get("prompt"), str) or not member["prompt"].strip():
                 raise ValueError("Each member needs its original role prompt")
             member.setdefault("title", member["id"])
-            member.setdefault("delegates_to", [i for i in ids if i != member["id"]])
+            # Only the lead hands out work. A teammate delegating mid-task waits in a busy
+            # teammate's queue and repeats work the lead already assigned.
+            member.setdefault("delegates_to", [i for i in ids if i != member["id"]]
+                              if member["id"] == scene["lead"] else [])
             if not isinstance(member["delegates_to"], list):
                 raise ValueError("delegates_to must be a list of agent IDs")
             if set(member["delegates_to"]) - set(ids):
