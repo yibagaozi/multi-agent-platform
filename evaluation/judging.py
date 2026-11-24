@@ -113,7 +113,8 @@ def review(criteria: list[dict], *, task: str, evidence: list[dict], chat,
 
 def trace_evidence(traces: list[dict], task_id: str, *, include_children: bool = True) -> list[dict]:
     result, budget = [], 120000
-    for event in traces:
+    # Walk back from the end: the final checks prove a task, so they must survive the budget.
+    for event in reversed(traces):
         tid = event.get("task_id") or ""
         if event.get("stage") != "execution" or not (
                 tid == task_id or include_children and tid.startswith(task_id + ".")):
@@ -129,4 +130,4 @@ def trace_evidence(traces: list[dict], task_id: str, *, include_children: bool =
         result.append({"id": event["record_id"], "agent_id": event.get("agent_id"),
                        "kind": "observation" if event["event"] == "tool_result" else "dialogue",
                        "text": snippet, "truncated": len(snippet) < len(text)})
-    return result
+    return result[::-1]
