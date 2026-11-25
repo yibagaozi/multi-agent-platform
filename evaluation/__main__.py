@@ -6,11 +6,22 @@ import sys
 
 
 def main(argv=None):
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == 'web':
+        from .web import main as web_main
+        return web_main(arguments[1:])
     parser = argparse.ArgumentParser(description="Multi-agent memory and scenario evaluation")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser('web', help='Start the local streaming chat UI (web --help for options)')
     importer = commands.add_parser("import-midtest", help="Read instructor ZIP into a configurable suite")
     importer.add_argument("--zip", required=True)
     importer.add_argument("--out", required=True)
+    prepare = commands.add_parser('prepare', help='Prepare arbitrary similar-format classroom tasks without executing them')
+    prepare.add_argument('--zip')
+    prepare.add_argument('--roles')
+    prepare.add_argument('--task', action='append', default=[])
+    prepare.add_argument('--input-dir')
+    prepare.add_argument('--out', required=True)
     for name in ("run", "compare"):
         command = commands.add_parser(name)
         command.add_argument("--suite", required=True)
@@ -23,6 +34,8 @@ def main(argv=None):
         command.add_argument("--sandbox", choices=["docker", "local"], default="docker")
         command.add_argument("--judge", choices=["on", "off"], default="on")
         command.add_argument("--consolidate", choices=["on", "off"], default="on")
+        command.add_argument('--profile', choices=['standard', 'classroom'], default='standard')
+        command.add_argument('--network', choices=['on', 'off'])
         if name == "run":
             command.add_argument("--memory", choices=["on", "off"], default="on")
             command.add_argument("--parallel", action="store_true",
@@ -32,7 +45,10 @@ def main(argv=None):
     args = vars(parser.parse_args(argv))
     action = args.pop("command")
     try:
-        if action == "import-midtest":
+        if action == 'prepare':
+            from .preparation import prepare_suite
+            path = prepare_suite(**args)
+        elif action == "import-midtest":
             from .importer import import_midtest
             path = import_midtest(args["zip"], args["out"])
         elif action == "report":
@@ -51,7 +67,7 @@ def main(argv=None):
                 return 0 if goal["assigned"] and goal["confirmed_completed"] == goal["assigned"] else 2
         print(path)
         return 0
-    except (ValueError, KeyError, OSError, json.JSONDecodeError) as error:
+    except (ValueError, TypeError, KeyError, OSError, json.JSONDecodeError) as error:
         print(f"Evaluation error: {error}", file=sys.stderr)
         return 2
 

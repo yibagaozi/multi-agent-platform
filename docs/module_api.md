@@ -330,7 +330,7 @@ reset_all(keep_memory: bool = True) -> None
 | Category | Tool          | Arguments                          | Description                                    | Critical |
 | -------- | ------------- | ---------------------------------- | ---------------------------------------------- | -------- |
 | Search   | `web_search`  | `query`, `max_results=5`           | Returns titles, links, and snippets            | No       |
-| Search   | `web_fetch`   | `url`                              | Fetches a page as plain text                   | No       |
+| Search   | `web_fetch`   | `url`, `start_char=0`               | Cached source text, URL/status and pagination  | No       |
 | Files    | `read_file`   | `path`                             | Reads a file                                   | No       |
 | Files    | `write_file`  | `path`, `content`                  | Creates a file, overwriting any existing one   | No       |
 | Files    | `update_file` | `path`, `old`, `new`               | Replaces the `old` snippet with `new`          | No       |
@@ -349,3 +349,55 @@ reset_all(keep_memory: bool = True) -> None
 - `RunResult.ok` and runtime task `ok` describe execution only. C reports independent acceptance (`passed`, `failed`, `unjudged`, `error`) and counts confirmed completion only when execution and acceptance both succeed.
 - Use top-level goal wall time for total execution duration; do not sum nested subtask wall time. Count tokens from LLM events only. Validation, review and memory-consolidation calls are tagged separately.
 - The team now primarily exchanges deliverables through `git_sync`, `git_submit`, `git_merge`, `git_publish`; `share_file` remains available. The CLI suite adapter uses the runtime's current tool registry rather than assuming this document's earlier tool list is exhaustive.
+
+## Optional execution controls / 现场优化接口
+
+最新扩展见 [单次对话自动交付修复](单次对话自动交付修复.md)：评测 profile 默认共享 160 次调用，
+最多两轮各 20 次自动补做、一次无工具空回复补答。`Team.continue_goal(task_id, instruction)`
+关联同一目标，不重新分配初始预算；`group_message` 的简短继续命令也使用此入口。
+`group_message(text, new_goal=True)` 可显式开始独立任务，配置中的顺序任务使用该选项。
+`RunResult` 增加 `attempts`、`tool_checks`、`delivery` 和 `supplementary_final`。
+trace 增加 `goal_recovery`、`goal_segment_finish`、`task_resume`；同目标人工接续的 runtime
+任务日志采用 `kind=task_update`，原目标记录原位更新，旧验收/快照保留在 revisions。
+`model_request.final_response_retry` 标识唯一无工具补答；它的 LLM Token 仍只按实际事件计算一次。
+
+补答只解决正文缺失；正常阶段依靠补答才返回的目标仍会在有额度时进入自动整合检查，
+避免只生成一份交接说明便跳过实际补做。
+
+Existing direct calls remain valid. Raw `AgentSpec` defaults keep `finalize_steps=0`,
+`context_chars=0`, `defer_cleanup=False`; raw `Team` defaults to `goal_policy=None`.
+The evaluation CLI applies a standard or classroom profile explicitly at its adapter layer.
+
+```python
+from orchestrator import Team
+from orchestrator.budget import GoalPolicy
+
+team = Team(runtime, members=members, lead="lead",
+            goal_policy=GoalPolicy(max_model_calls=80, reserve_calls=8),
+            spec_overrides={"max_steps": 40, "finalize_steps": 4,
+                            "context_chars": 24000, "tool_result_chars": 1600,
+                            "defer_cleanup": True})
+```
+
+- `GoalPolicy` limits logical model calls, cooperative active time, subtask dispatches and
+  research calls across the entire root goal, including model retries and lead consultations.
+  Runtime HTTP retries within one `chat()` are not separate logical calls. New root goals
+  receive fresh budgets; scene dialogue/workspaces remain intact.
+- `goal_budget` / `goal_deadline` are additional unsuccessful stop reasons. Unfinished work
+  is saved to the actor's branch, with an explicit incomplete-delivery output.
+- `finalize_steps` restricts new research/delegation/cleanup during closing and offers no
+  tools on the final model call. Calls returned despite these restrictions are rejected.
+- `context_chars` enables request compaction and native `read_evidence(id, offset=0)`.
+  Evidence is per attempt, each page up to 12000 characters; raw traces remain complete.
+- `model_request` traces include actual `messages`, `raw_messages`, `closing`, `budget`.
+  `task_finish` includes `budget`. Observers remain optional and failure isolated.
+- `web_fetch` supports `start_char`; web observations share a bounded per-scene cache.
+  Errors and challenge pages remain failed observations. `LLM_EXTRA_BODY` cannot override
+  protected conversation/model/tool/stream settings.
+- Evaluation JSON adds `network`, `inputs`, `goal_policy`, and task `required_outputs`.
+  Relative input paths resolve from the suite file. Classroom disables web tools, while
+  retaining the real model connection. `--mode offline` alone selects scripted responses.
+- New runs snapshot each subtask's own workspace before releasing the actor. Existing
+  historical goal snapshots are retained without retroactive changes.
+
+Configuration, commands and limitations: [现场运行优化说明](现场运行优化说明.md).

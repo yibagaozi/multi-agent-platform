@@ -24,8 +24,10 @@ def run_suite(suite_path: str | Path, *, out: str | Path = ".evaluation/runs",
               memory_root: str | Path = ".evaluation/memory", human="interactive",
               memory="on", mode="live", sandbox="docker", judge="on", consolidate="on",
               workspace_root: str | Path | None = None, env_file: str | Path | None = None,
-              parallel: bool = False) -> Path:
+              parallel: bool = False, profile='standard', network=None) -> Path:
     suite = load_suite(suite_path)
+    from .profiles import apply_profile
+    suite = apply_profile(suite, profile, network)
     environment = read_env_file(env_file) if env_file else {}
     if mode == "offline" and sandbox != "local":
         raise ValueError("Offline regression requires --sandbox local")
@@ -43,6 +45,7 @@ def run_suite(suite_path: str | Path, *, out: str | Path = ".evaluation/runs",
     settings = {"run_id": run_id, "started_at": datetime.now(timezone.utc).isoformat(),
                 "mode": mode, "human": human, "memory": memory, "sandbox": sandbox,
                 "judge": judge, "consolidate": consolidate,
+                "profile": profile, "network": network or 'scenario-config',
                 "workspace_root": str(workspace_root),
                 "scenario_ids": [s["id"] for s in suite["scenarios"]]}
     write_json(directory / "run.json", settings)

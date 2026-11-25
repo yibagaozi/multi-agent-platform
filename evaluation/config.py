@@ -52,6 +52,13 @@ def validate_suite(data: dict) -> dict:
                 raise ValueError("Invalid task id or prompt")
             tids.add(tid)
             task.setdefault("checks", [])
+            outputs = task.pop('required_outputs', [])
+            if not isinstance(outputs, list):
+                raise ValueError('required_outputs must be a list')
+            for path in outputs:
+                if not isinstance(path, str) or not path.strip():
+                    raise ValueError('required_outputs must contain file path patterns')
+                task['checks'].append({'type': 'file_exists', 'path': path})
             task.setdefault("criteria", [])
             if not isinstance(task["checks"], list) or not isinstance(task["criteria"], list):
                 raise ValueError("checks and criteria must be lists")
@@ -77,9 +84,27 @@ def validate_suite(data: dict) -> dict:
                     raise ValueError("Executable checks need a specific agent_id")
                 if check["type"] == "file_contains" and not isinstance(check.get("text"), str):
                     raise ValueError("file_contains requires text")
-        scene.setdefault("spec_overrides", {"max_steps": 40, "deadline_s": 600})
+        scene.setdefault("spec_overrides", {"max_steps": 60, "deadline_s": 600})
+        settings = scene['spec_overrides']
+        if not isinstance(settings, dict):
+            raise ValueError('spec_overrides must be an object')
+        for key in ('max_steps', 'finalize_steps', 'context_chars', 'tool_result_chars', 'final_response_retries'):
+            if key in settings and (isinstance(settings[key], bool) or not isinstance(settings[key], int)
+                                    or settings[key] < (1 if key in {'max_steps', 'tool_result_chars'} else 0)):
+                raise ValueError('Invalid AgentSpec setting: ' + key)
+        if 'goal_policy' in scene:
+            from orchestrator.budget import GoalPolicy
+            if not isinstance(scene['goal_policy'], dict):
+                raise ValueError('goal_policy must be an object')
+            GoalPolicy(**scene['goal_policy'])
+        if scene.get('network', 'on') not in {'on', 'off'}:
+            raise ValueError('network must be on or off')
     return suite
 
 
 def load_suite(path: str | Path) -> dict:
-    return validate_suite(json.loads(Path(path).read_text(encoding="utf-8")))
+    suite = validate_suite(json.loads(Path(path).read_text(encoding="utf-8")))
+    for scene in suite['scenarios']:
+        if scene.get('inputs'):
+            scene['inputs'] = str((Path(path).resolve().parent / scene['inputs']).resolve())
+    return suite

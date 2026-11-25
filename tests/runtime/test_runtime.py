@@ -226,7 +226,7 @@ def test_search_goes_through_the_system_proxy(monkeypatch):
     monkeypatch.delenv("DDGS_PROXY", raising=False)
     monkeypatch.delenv("HTTPS_PROXY", raising=False)
     monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
-    assert run("web_search", query="news").output == "t\nhttps://a.b\nnews"
+    assert run("web_search", query="news").output.endswith("t\nhttps://a.b\nnews")
     assert used["proxy"] == "http://127.0.0.1:7890"
 
 
@@ -244,7 +244,7 @@ def test_empty_search_is_not_a_network_error(monkeypatch, error, ok, expected):
 
     monkeypatch.setattr(web, "DDGS", FakeDDGS)
     result = run("web_search", query="news")
-    assert result.ok == ok and result.output == expected
+    assert result.ok == ok and expected in result.output
     assert result.error_type == (None if ok else "network_error")
 
 

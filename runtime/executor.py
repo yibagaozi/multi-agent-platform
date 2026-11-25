@@ -111,7 +111,15 @@ def execute_tool(agent_id: str, task_id: str, name: str, args: dict,
     except Exception as exc:
         # Show workspace paths as the agent writes them, not as host paths it cannot use.
         workspace = str(config.SANDBOX_ROOT / agent_id / "workspace")
-        output = str(exc).replace(workspace + os.sep, "").replace(workspace, ".")
+        output = str(exc)
+        if isinstance(exc, OSError) and exc.filename:
+            try:
+                relative = Path(exc.filename).relative_to(workspace).as_posix()
+                output = output.replace(repr(str(exc.filename)), repr(relative))
+            except ValueError:
+                pass
+        for prefix in (workspace, workspace.replace('\\', '\\\\')):
+            output = output.replace(prefix + os.sep.replace('\\', '\\\\'), '').replace(prefix + os.sep, '').replace(prefix, '.')
         error = _error_type(exc)
     event = log_event("tool", name, agent_id, task_id, start, error is None, error, args, output)
     return ToolResult(error is None, _clip(output), error, event["duration_ms"])

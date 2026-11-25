@@ -19,16 +19,18 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Literal
 
 from .contracts import LLMResponse, RuntimeAPI, ToolResult
 from .tracing import TraceCallback, emit
+from .context import compact_messages
 
 log = logging.getLogger(__name__)
 
 StopReason = Literal[
-    "final_answer", "waiting_human", "max_steps", "deadline", "llm_error", "stuck", "crash", "queue_timeout"
+    "final_answer", "waiting_human", "max_steps", "deadline", "llm_error", "stuck", "crash", "queue_timeout",
+    "goal_budget", "goal_deadline", "empty_final"
 ]
 
 ASK_HUMAN = "ask_human"
@@ -37,6 +39,7 @@ ASK_HUMAN = "ask_human"
 # Keep it short; every entry costs a round trip to a person. B still blocks its own
 # critical tools even if one is missing here, so this list can add checks, never remove them.
 DEFAULT_APPROVAL_TOOLS = frozenset({"git_push", "delete_file"})
+CLOSING_BLOCKED_TOOLS = frozenset({'delegate', 'ask_pm', 'web_search', 'web_fetch', 'delete_file', 'git_push'})
 
 # This text is all the model sees about when to ask, so it steers how often runs pause.
 ASK_HUMAN_DESCRIPTION = (
@@ -86,6 +89,19 @@ class AgentSpec:
     allow_ask_human: bool = True
     approval_tools: frozenset[str] = DEFAULT_APPROVAL_TOOLS  # pause for a human before running
     max_repeat_successes: int = 3  # identical call AND result; 0 disables the no-progress guard
+    finalize_steps: int = 0  # opt-in: reserve final calls for integration and delivery
+    context_chars: int = 0
+    tool_result_chars: int = 1600
+    defer_cleanup: bool = False
+    final_response_retries: int = 0
+
+    def __post_init__(self):
+        for name in ('finalize_steps', 'context_chars', 'tool_result_chars', 'final_response_retries'):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < (1 if name == 'tool_result_chars' else 0):
+                raise ValueError('Invalid execution control: ' + name)
+        if self.final_response_retries > 1:
+            raise ValueError('Only one supplementary final response is allowed')
 
 
 @dataclass
@@ -118,6 +134,7 @@ class ToolOutcome:
     ok: bool
     error_type: str | None
     output_fingerprint: str = ""
+    output_excerpt: str = ""
 
 
 @dataclass
@@ -144,6 +161,11 @@ class RunState:
     outcomes: list[ToolOutcome] = field(default_factory=list)
     last_text: str = ""
     attempt_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    evidence: dict = field(default_factory=dict)
+    references: dict = field(default_factory=dict)
+    written: list[str] = field(default_factory=list)
+    final_only: bool = False
+    step_limit: int | None = None
 
 
 @dataclass
@@ -165,6 +187,10 @@ class RunResult:
     new_messages: list[dict] = field(default_factory=list)
     error_fingerprint: str | None = None  # the repeated failure, when stop_reason == "stuck"
     suspension: Suspension | None = None  # set when stop_reason == "waiting_human"
+    tool_checks: list[dict] = field(default_factory=list)
+    delivery: dict = field(default_factory=dict)
+    attempts: list[dict] = field(default_factory=list)
+    supplementary_final: bool = False
 
     @property
     def waiting_for_human(self) -> bool:
@@ -225,6 +251,7 @@ class Agent:
         memory: MemoryProvider | None = None,
         clock: Callable[[], float] = time.monotonic,
         on_trace: TraceCallback | None = None,
+        budget_provider=None,
     ) -> None:
         self.spec = spec
         self._rt = runtime
@@ -232,12 +259,15 @@ class Agent:
         self._memory = memory
         self._clock = clock
         self._on_trace = on_trace
+        self._budget_provider = budget_provider
         self._b_tools, self._all_tools, self._schemas = self._build_toolset()
 
-    def run(self, task_id: str, user_input: str, history: list[dict] | None = None) -> RunResult:
+    def run(self, task_id: str, user_input: str, history: list[dict] | None = None, *,
+            max_steps: int | None = None) -> RunResult:
         start = self._clock()
         messages = [self._system_message(user_input), *(history or [])]
         state = RunState(self.spec.agent_id, task_id, messages, first_new=len(messages))
+        state.step_limit = max_steps
         messages.append({"role": "user", "content": user_input})
         self._trace(state, "agent_start", messages=messages)
         return self._drive(state, start)
@@ -292,19 +322,48 @@ class Agent:
                               f"{n} times in a row with the same arguments.")
                     return self._finish(state, start, False, "stuck", output, fingerprint=fingerprint)
 
-            if state.steps >= self.spec.max_steps:
-                output = state.last_text or f"No final answer after {state.steps} steps."
+            limit = state.step_limit if state.step_limit is not None else self.spec.max_steps
+            if state.steps >= limit:
+                output = self._stopped(state, "max_steps")
                 return self._finish(state, start, False, "max_steps", output)
             if self._past_deadline(state, start):
-                return self._finish(state, start, False, "deadline", state.last_text or "Ran out of time.")
+                return self._finish(state, start, False, "deadline", self._stopped(state, "deadline"))
+
+            budget = self._budget_provider(state.task_id) if self._budget_provider else None
+            owner = bool(budget and state.task_id.count('.') == 0 and state.agent_id == budget.owner)
+            if budget:
+                stopped = budget.take_call(owner)
+                if stopped:
+                    return self._finish(state, start, False, stopped, self._stopped(state, stopped))
+            left = limit - state.steps
+            if budget:
+                left = min(left, budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls))
+            closing = bool(self.spec.finalize_steps and left <= self.spec.finalize_steps)
+            state.final_only = bool(self.spec.finalize_steps and left <= 1)
+            schemas = self._schemas
+            if closing or budget and budget.phase == 'recovery':
+                schemas = [s for s in schemas if _tool_name(s) not in CLOSING_BLOCKED_TOOLS]
+            if state.final_only:
+                schemas = []
+            messages = (compact_messages(state.messages, state.first_new, state.references,
+                         state.evidence, max_chars=self.spec.context_chars,
+                         result_chars=self.spec.tool_result_chars)
+                        if self.spec.context_chars else copy.deepcopy(state.messages))
+            if self.spec.finalize_steps or budget:
+                messages[0]['content'] += ('\nExecution control: ' + json.dumps(budget.snapshot() if budget else {})
+                    + f'; calls left for this attempt including this call: {left}. '
+                    + ('FINAL RESPONSE ONLY. State actual artifacts, checks and limitations.' if state.final_only else
+                       'CLOSING: merge existing work, save required artifacts, perform one focused check and deliver.'
+                       if closing else 'Write the smallest required artifact early, then improve it. Batch essential human questions. Keep temporary validation files; avoid optional cleanup.'))
 
             state.steps += 1
-            self._trace(state, "model_request", messages=state.messages, tools=self._schemas,
-                        step=state.steps)
+            self._trace(state, "model_request", messages=messages, raw_messages=state.messages,
+                        tools=schemas, step=state.steps, closing=closing,
+                        budget=budget.snapshot() if budget else None)
             try:
                 resp = self._rt.chat(
-                    state.messages,
-                    self._schemas or None,
+                    messages,
+                    schemas or None,
                     agent_id=state.agent_id,
                     task_id=state.task_id,
                     temperature=self.spec.temperature,
@@ -315,10 +374,13 @@ class Agent:
 
             _add_usage(state.usage, resp.usage)
             finish = getattr(resp, "finish_reason", None)  # runtimes without it never report a cut
-            if not resp.tool_calls and (not resp.content or finish == "length"):
+            if not resp.tool_calls and (not (resp.content or '').strip() or finish == "length"):
                 # An empty or cut-off reply is not an answer. Ask once for a short one, then stop.
                 self._trace(state, "model_response", message=_assistant_message(resp),
                             usage=resp.usage, finish_reason=finish)
+                if self.spec.final_response_retries and (state.final_only or state.steps >= limit
+                        or state.messages[-1].get('content') == CUT_OFF_NOTICE):
+                    return self._retry_final(state, start, budget, owner)
                 if state.messages[-1].get("content") == CUT_OFF_NOTICE:
                     return self._finish(state, start, False, "llm_error",
                                         state.last_text or "The model's replies were empty or cut off.")
@@ -334,12 +396,51 @@ class Agent:
 
     def _record(self, state: RunState, call_id: str, name: str, args, result: ToolResult) -> None:
         state.messages.append(_tool_message(call_id, result))
+        eid = state.attempt_id + ':' + str(len(state.messages) - 1)
+        state.references[len(state.messages) - 1] = eid
+        state.evidence[eid] = {'name': name, 'ok': result.ok, 'text': state.messages[-1]['content']}
+        if result.ok and name in {'write_file', 'update_file'} and isinstance(args, dict):
+            path = args.get('path')
+            if isinstance(path, str) and path not in state.written:
+                state.written.append(path)
         self._trace(state, "tool_result", name=name, args=args, ok=result.ok,
                     error_type=result.error_type, message=state.messages[-1])
         state.outcomes.append(
             ToolOutcome(name, args if isinstance(args, dict) else {}, result.ok, result.error_type,
-                        hashlib.sha256(result.output.encode()).hexdigest())
+                        hashlib.sha256(result.output.encode()).hexdigest(), result.output[:1000])
         )
+
+    def _retry_final(self, state, start, budget, owner):
+        """One independent, tool-free reply; never promote reasoning to a final answer."""
+        if budget and not budget.take_final_call(owner):
+            return self._finish(state, start, False, 'empty_final', self._stopped(state, 'empty_final'))
+        state.steps += 1
+        state.final_only = True
+        state.messages.append({'role': 'user', 'content':
+            'The final reply had no usable answer. This is the sole supplementary response. '
+            'Do not reason at length or request tools. Give a short user-facing handoff: actual saved '
+            'paths, checks actually run and unresolved requirements. Do not claim acceptance.'})
+        messages = compact_messages(state.messages, state.first_new, state.references, state.evidence,
+                                    max_chars=self.spec.context_chars or 24000,
+                                    result_chars=self.spec.tool_result_chars)
+        self._trace(state, 'model_request', messages=messages, raw_messages=state.messages,
+                    tools=[], step=state.steps, closing=True, final_response_retry=True,
+                    budget=budget.snapshot() if budget else None)
+        try:
+            resp = self._rt.chat(messages, None, agent_id=state.agent_id, task_id=state.task_id,
+                                 temperature=self.spec.temperature)
+        except Exception as exc:
+            return self._finish(state, start, False, 'empty_final', f'Final supplementary reply failed: {exc!r}')
+        _add_usage(state.usage, resp.usage)
+        state.messages.append(_assistant_message(resp))
+        self._trace(state, 'model_response', message=state.messages[-1], usage=resp.usage,
+                    finish_reason=getattr(resp, 'finish_reason', None), final_response_retry=True)
+        for call in resp.tool_calls or []:
+            self._record(state, call.get('id', ''), call.get('name', ''), call.get('args'),
+                         _error('closing', 'Supplementary response cannot execute any tools.'))
+        if resp.tool_calls or not (resp.content or '').strip() or getattr(resp, 'finish_reason', None) == 'length':
+            return self._finish(state, start, False, 'empty_final', self._stopped(state, 'empty_final'))
+        return replace(self._finish(state, start, True, 'final_answer', resp.content), supplementary_final=True)
 
     def _suspend(self, state: RunState, request: HumanRequest, start: float) -> RunResult:
         log.info("%s/%s waiting for human (%s)", state.agent_id, state.task_id, request.kind)
@@ -373,6 +474,9 @@ class Agent:
             new_messages=state.messages[state.first_new:],
             error_fingerprint=fingerprint,
             suspension=suspension,
+            tool_checks=[{'tool': item.name, 'ok': item.ok, 'error_type': item.error_type,
+                          'output': item.output_excerpt, 'attempt_id': state.attempt_id}
+                         for item in state.outcomes if item.name in {'run_tests', 'run_python'}],
         )
 
     def _past_deadline(self, state: RunState, start: float) -> bool:
@@ -385,9 +489,16 @@ class Agent:
 
     # --- tool dispatch -------------------------------------------------------------------
 
+    def _stopped(self, state, reason):
+        return (f'Stopped without final delivery: {reason}. Written paths (not acceptance evidence): '
+                + json.dumps(state.written, ensure_ascii=False)
+                + '. Inspect saved artifacts; unfinished requirements remain unverified.')
+
     def _dispatch(self, state: RunState, call: dict) -> ToolResult | HumanRequest:
         task_id = state.task_id
         name, args, call_id = call.get("name", ""), call.get("args"), call.get("id", "")
+        if state.final_only:
+            return _error('closing', 'Final response only: tool call was not executed. Report saved work and limitations.')
         if isinstance(args, str):  # B hands back arguments that were not valid JSON as the raw text
             return _error("invalid_args",
                           f"The arguments for `{name}` were not valid JSON, so it did not run: "
@@ -395,6 +506,31 @@ class Agent:
                           "argument was cut off, write the file in smaller parts.")
         if not isinstance(args, dict):
             return _error("invalid_args", f"Arguments for `{name}` must be a JSON object.")
+
+        if name == 'read_evidence' and self.spec.context_chars:
+            eid, offset = args.get('id'), args.get('offset', 0)
+            if not isinstance(eid, str) or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                return _error('invalid_args', 'read_evidence needs a string id and nonnegative integer offset.')
+            item = state.evidence.get(eid)
+            if not item:
+                return _error('invalid_args', 'Unknown evidence ID in this attempt.')
+            return ToolResult(True, item['text'][offset:offset + 12000], None, 0)
+        budget = self._budget_provider(task_id) if self._budget_provider else None
+        if budget and budget.seconds_left() <= 0:
+            return _error('goal_deadline', 'Goal time expired; this tool call was not executed.')
+        owner = bool(budget and '.' not in task_id and state.agent_id == budget.owner)
+        limit = state.step_limit if state.step_limit is not None else self.spec.max_steps
+        left = limit - state.steps + 1
+        if budget:
+            left = min(left, budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls))
+        if (self.spec.finalize_steps and left <= self.spec.finalize_steps or budget and budget.phase == 'recovery') and name in CLOSING_BLOCKED_TOOLS:
+            return _error('closing', 'Closing phase: integrate saved work and deliver; this call was not executed.')
+        if name in {'web_search', 'web_fetch'} and name in self._b_tools and budget and not budget.take_web(state.agent_id):
+            return _error('research_budget', 'Research limit reached. Use existing evidence; write required outputs with explicit uncertainties.')
+        if self.spec.defer_cleanup and name == 'delete_file' and args.get('path') in state.written:
+            parts = str(args['path']).replace('\\', '/').split('/')
+            if any(part in {'.scratch', '.validation'} for part in parts):
+                return _error('cleanup_deferred', 'Temporary file retained until after delivery. No deletion or approval occurred.')
 
         if name == ASK_HUMAN and self.spec.allow_ask_human:
             question = args.get("question")
@@ -457,6 +593,8 @@ class Agent:
     def _build_toolset(self) -> tuple[set[str], set[str], list[dict]]:
         if ASK_HUMAN in self._internal:
             raise ValueError(f"`{ASK_HUMAN}` is reserved for the agent loop")
+        if self.spec.context_chars and 'read_evidence' in self._internal:
+            raise ValueError('read_evidence is reserved for the agent loop')
 
         b_schemas = self._rt.list_tools()
         b_names = {_tool_name(s) for s in b_schemas}
@@ -477,6 +615,12 @@ class Agent:
         if self.spec.allow_ask_human:
             schemas.append(ASK_HUMAN_SCHEMA)
             all_names.add(ASK_HUMAN)
+        if self.spec.context_chars:
+            schemas.append({'type': 'function', 'function': {'name': 'read_evidence',
+                'description': 'Read full retained tool evidence in this attempt, up to 12000 characters per page.',
+                'parameters': {'type': 'object', 'properties': {'id': {'type': 'string'},
+                               'offset': {'type': 'integer'}}, 'required': ['id']}}})
+            all_names.add('read_evidence')
         return b_names, all_names, schemas
 
     def _system_message(self, user_input: str) -> dict:

@@ -43,10 +43,12 @@ class Recorder:
         self._append("events", event, self.events)
 
 
-def snapshot_artifacts(sandbox_root: Path, destination: Path) -> list[dict]:
+def snapshot_artifacts(sandbox_root: Path, destination: Path, agent_id=None) -> list[dict]:
     manifest = []
     for workspace in sorted(sandbox_root.glob("*/workspace")):
         agent = workspace.parent.name
+        if agent_id is not None and agent != agent_id:
+            continue
         for parent, dirs, files in os.walk(workspace, followlinks=False):
             dirs[:] = [d for d in dirs if d not in {".git", "__pycache__", ".pytest_cache"}
                        and not (Path(parent) / d).is_symlink()]

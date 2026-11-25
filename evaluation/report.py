@@ -41,6 +41,7 @@ def generate_report(run_dir: str | Path) -> dict:
     write_json(directory / "report.json", report)
     lines = ["# Evaluation report", "", f"Run: `{run['run_id']}`", "",
              f"Mode: **{run['mode']}**; human: **{run['human']}**; memory retrieval: **{run['memory']}**.", "",
+             f"Profile: {run.get('profile', 'legacy')}; network override: {run.get('network', 'legacy')}; judge: {run.get('judge', 'unknown')}; consolidation: {run.get('consolidate', 'unknown')}.", "",
              "Offline scripted results validate infrastructure only; they are not Mid Test performance.", "",
              "Confirmed completion requires normal execution AND passed acceptance. Unjudged, review errors and blocked tasks remain in the denominator.", "",
              "| Level | Assigned | Execution success | Confirmed completed | Failed acceptance | Unjudged | Review errors |",
@@ -64,12 +65,21 @@ def generate_report(run_dir: str | Path) -> dict:
             lines += [f"Blocked/error: {scene['error']}", ""]
         lines += ["Memory record counts before: " + json.dumps(scene.get("memory_before", {}))
                   + "; after: " + json.dumps(scene.get("memory_after", {})) + ".", ""]
+        if 'web_cache' in scene:
+            lines += ['Web observations: ' + json.dumps(scene['web_cache']) + '.', '']
         for row in scene.get("records", []):
             lines += [f"- `{row['task_id']}` ({row.get('kind', 'goal')}): execution={row['execution_ok']}; "
                       f"acceptance={row['acceptance_status']}; wall={row['wall_ms']} ms; "
                       f"active={row['active_ms']} ms; stop={row['stop_reason']}."]
             if row.get("artifacts"):
                 lines.append(f"  - [Artifacts](scenarios/{scene['scenario_id']}/{row['artifacts']})")
+            if row.get('delivery_report'):
+                lines.append(f"  - [Delivery handoff](scenarios/{scene['scenario_id']}/{row['delivery_report']})")
+            if row.get('attempts'):
+                lines.append(f"  - Execution segments: {len(row['attempts'])}; historical revisions: {len(row.get('revisions', []))}. Same goal, not additional completion-rate entries.")
+            if row.get('budget'):
+                lines.append('  - Shared goal budget: ' + json.dumps(row['budget'])
+                             + f"; human waiting={row.get('human_wait_ms')} ms.")
             if not row["execution_ok"]:
                 lines.append("  - Execution detail: " + row.get("output", "")[:1000].replace("\n", " "))
             for check in [*row.get("checks", []), *row.get("review", [])]:
@@ -81,7 +91,7 @@ def generate_report(run_dir: str | Path) -> dict:
                          + (f"; error={consolidation['error']}" if consolidation.get("error") else ""))
         lines.append("")
     lines += ["## Evidence and limitations", "",
-              "Each scenario directory contains config, full trace, stage-tagged runtime events, task artifact snapshots and judgments. Artifacts are captured after the goal, not independently at each subtask finish.", "",
+              "Each scenario directory contains config, full trace, stage-tagged runtime events, task artifact snapshots and judgments. New runs capture each subtask workspace before releasing its actor, and all goal workspaces before the next task. Historical runs may only have goal-level snapshots.", "",
               "Model judgments are evidence-based assessments, not guaranteed ground truth. Inspect criterion evidence and independently verify critical behavior. Review/extraction time and tokens are reported separately from task execution.", ""]
     (directory / "report.md").write_text("\n".join(lines), encoding="utf-8")
     return report

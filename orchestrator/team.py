@@ -43,6 +43,7 @@ root at scenario boundaries rather than resetting between related tasks.
 from __future__ import annotations
 
 import dataclasses
+from contextlib import nullcontext
 import logging
 import re
 import threading
@@ -56,6 +57,9 @@ from .agent import Agent, AgentSpec, HumanRequest, InternalTool, MemoryProvider,
 from .contracts import RuntimeAPI, ToolResult
 from .roles import DEFAULT_TEAM, Role
 from .tracing import TraceCallback, emit
+from .budget import GoalBudget, GoalPolicy
+from .delivery import inventory, primary_files, handoff as delivery_handoff
+from .continuation import is_continue
 
 log = logging.getLogger(__name__)
 
@@ -65,7 +69,8 @@ ASK_PM = "ask_pm"
 SYNC, MERGE, SUBMIT = "git_sync", "git_merge", "git_submit"
 # Stop reasons a sub-task is run again for, and those whose unfinished work is still saved.
 RETRYABLE = frozenset({"llm_error"})
-OUT_OF_BUDGET = frozenset({"deadline", "max_steps"})
+OUT_OF_BUDGET = frozenset({"deadline", "max_steps", "goal_budget", "goal_deadline", "empty_final"})
+RECOVERABLE = OUT_OF_BUDGET
 
 HumanHandler = Callable[[str, HumanRequest], dict]  # (agent_id, request) -> {"approved", "answer"}
 Listener = Callable[[str, str], None]  # (speaker, text), for showing the conversation live
@@ -140,6 +145,7 @@ class Team:
         id_prefix: str | None = None,
         spec_overrides: dict | None = None,  # e.g. {"temperature": 0.2, "deadline_s": 300}
         on_trace: TraceCallback | None = None,
+        goal_policy: GoalPolicy | None = None,
     ) -> None:
         roster = list(members)
         ids = [agent_id for agent_id, _ in roster]
@@ -159,6 +165,11 @@ class Team:
         self._human = human or auto_human()
         self._on_message = on_message
         self._on_trace = on_trace
+        self._goal_policy = goal_policy
+        self._budgets = {}
+        self._human_answers = []
+        self._goal_scopes = {}
+        self._goal_records = {}
         self.lead = lead
         self.max_depth = max_depth
         self.subtask_retries = subtask_retries
@@ -190,7 +201,8 @@ class Team:
                 tools.append(InternalTool(ASK_PM_SCHEMA, self._ask_pm, waits_on_others=True))
             settings = {"tools": list(role.tools), "allow_ask_human": role.can_ask_human, **(spec_overrides or {})}
             agent = Agent(AgentSpec(agent_id, role.prompt, **settings), runtime,
-                          internal_tools=tools, memory=memory, on_trace=on_trace)
+                          internal_tools=tools, memory=memory, on_trace=on_trace,
+                          budget_provider=self._budget)
             self.members[agent_id] = Member(agent_id, role, agent, frozenset(a for a, _ in targets))
 
     # --- what humans and the evaluator call -----------------------------------------------
@@ -199,8 +211,15 @@ class Team:
         """Give a goal to the lead agent. This is the entry point for batch evaluation."""
         return self._run_task(self.lead, self._new_goal_id(), goal, kind="goal")
 
-    def group_message(self, text: str) -> RunResult:
+    def group_message(self, text: str, *, new_goal: bool = False) -> RunResult:
         """A human message in the group chat: @agent addresses one teammate, else the lead."""
+        if not new_goal and is_continue(text):
+            with self._lock:
+                last = next((tid for tid in reversed(self._goal_records)
+                             if self._goal_scopes.get(tid) is None), None)
+            if last is None:
+                raise ValueError('没有可继续的群聊原任务')
+            return self.continue_goal(last, text)
         self._post("human", text)
         target = self._mentioned(text) or self.lead
         res = self._run_task(target, self._new_goal_id(), self._group_prompt(text), kind="goal", subject=text)
@@ -211,7 +230,33 @@ class Team:
         """A private message to one agent; the group does not see it."""
         if agent_id not in self.members:
             raise ValueError(f"no agent {agent_id!r}; agents: {', '.join(self.members)}")
-        return self._run_task(agent_id, self._new_goal_id(), text, kind="goal")
+        if is_continue(text):
+            with self._lock:
+                last = next((tid for tid in reversed(self._goal_records)
+                             if self._goal_scopes.get(tid) == agent_id), None)
+            if last is None:
+                raise ValueError('没有可继续的私聊原任务')
+            return self.continue_goal(last, text)
+        task_id = self._new_goal_id()
+        with self._lock:
+            self._goal_scopes[task_id] = agent_id
+        return self._run_task(agent_id, task_id, text, kind="goal")
+
+    def continue_goal(self, task_id: str, instruction: str = 'Continue the unfinished work.') -> RunResult:
+        """Continue one original goal, using its remaining repair allowance, not a new budget."""
+        with self._lock:
+            original = self._goal_records.get(task_id)
+            if original is None or '.' in task_id:
+                raise ValueError('No original goal in this session matches the continuation')
+            if original.get('result') is None or original['result'].ok:
+                raise ValueError('The goal is running or has already returned a final answer')
+        if self._goal_scopes.get(task_id) is None:
+            self._post('human', instruction)
+        res = self._run_task(original['agent_id'], task_id, original['text'], kind='goal',
+                             continuation=instruction)
+        if self._goal_scopes.get(task_id) is None:
+            self._post(original['agent_id'], res.output)
+        return res
 
     def new_session(self) -> None:
         """Forget every conversation, so the next goal starts as if the team had just been built.
@@ -233,49 +278,142 @@ class Team:
             self.group = []
             self._texts.clear()
             self._children.clear()
+            self._human_answers.clear()
+            self._goal_scopes.clear()
+            self._budgets.clear()
+            self._goal_records.clear()
 
     # --- running tasks --------------------------------------------------------------------
 
     def _run_task(self, agent_id: str, task_id: str, text: str, *, kind: str, start: float | None = None,
-                  subject: str | None = None, base: str | None = None) -> RunResult:
+                  subject: str | None = None, base: str | None = None,
+                  continuation: str | None = None) -> RunResult:
         """Run a task on `agent_id` once it is free.
 
         `subject` names its commits (default: text); `base` is the delegator, whose branch the
         agent starts from on top of main.
         """
         member = self.members[agent_id]
+        if kind == 'goal' and self._goal_policy and continuation is None:
+            with self._lock:
+                self._budgets[task_id] = GoalBudget(self._goal_policy, agent_id)
         start = time.time() if start is None else start  # a sub-task's clock starts when delegated
-        emit(self._on_trace, "task_start", agent_id, task_id, kind=kind, text=text,
+        if kind == 'goal':
+            with self._lock:
+                if continuation is None:
+                    self._goal_records[task_id] = {'agent_id': agent_id, 'text': text,
+                        'start': start, 'segments': [], 'checks': [], 'result': None,
+                        'participants': {agent_id}}
+                goal_data = self._goal_records[task_id]
+                start = goal_data['start']
+        elif task_id.split('.')[0] in self._goal_records:
+            with self._lock:
+                self._goal_records[task_id.split('.')[0]]['participants'].add(agent_id)
+        emit(self._on_trace, "task_resume" if continuation is not None else "task_start", agent_id, task_id, kind=kind, text=text,
              parent_task_id=task_id.rsplit(".", 1)[0] if kind == "subtask" else None)
-        if not self._claim(agent_id):
+        if not self._claim(agent_id, self._budget(task_id)):
             res = RunResult(False, "queue_timeout",
                             f"{agent_id} stayed busy for {self.queue_timeout_s:g} s, so this task never started.",
                             0, 0, {"prompt_tokens": 0, "completion_tokens": 0})
+            if kind == 'goal':
+                budget = self._budget(task_id)
+                if budget:
+                    delivery, summary = delivery_handoff(task_id, res, inventory(self._rt, goal_data['participants'], agent_id))
+                    res = dataclasses.replace(res, output=summary, delivery=delivery)
+                    budget.freeze()
+                goal_data['result'] = res
             self._log_task(kind, agent_id, task_id, start, text, res)
             return res
         try:
             with self._lock:
                 self._texts[task_id] = text
+            budget = self._budget(task_id)
+            if continuation is not None:
+                if not budget or goal_data['result'].ok or not budget.begin_recovery():
+                    raise ValueError('原任务没有剩余补做额度；不会创建新目标或重置预算。请查看现有交付摘要。')
             attempts = 1 + (self.subtask_retries if kind == "subtask" else 0)
-            prompt = text + self._sync(agent_id, task_id, base)
+            prompt = (self._recovery_prompt(task_id, continuation) if continuation is not None else
+                      text + self._sync(agent_id, task_id, base))
             for _ in range(attempts):
-                res = self._attempt(member, task_id, prompt)
+                res = self._attempt(member, task_id, prompt,
+                                    max_steps=budget.policy.recovery_calls if continuation is not None else None)
                 # Only a failed model call is worth a fresh start. Out of time, out of steps
                 # or stuck would end the same way again.
                 if res.ok or res.stop_reason not in RETRYABLE:
                     break
                 prompt = (f"{text}\n\nA previous attempt failed ({res.stop_reason}): {res.output}\n"
                           "Your workspace still holds its files, so continue from them.")
+            if kind == 'goal':
+                self._remember_segment(task_id, res)
+                while budget and ((not res.ok and res.stop_reason in RECOVERABLE)
+                        or (res.supplementary_final and budget.phase == 'execution')) and budget.begin_recovery():
+                    self._save(agent_id, task_id, 'checkpoint before bounded recovery')
+                    emit(self._on_trace, 'goal_recovery', agent_id, task_id,
+                         previous_stop_reason=res.stop_reason, budget=budget.snapshot())
+                    res = self._attempt(member, task_id, self._recovery_prompt(task_id),
+                                        max_steps=budget.policy.recovery_calls)
+                    self._remember_segment(task_id, res)
+                segments = goal_data['segments']
+                checks = [check for segment in segments for check in segment.tool_checks]
+                checks += goal_data['checks']
+                res = dataclasses.replace(res, steps=sum(s.steps for s in segments),
+                    duration_ms=sum(s.duration_ms for s in segments),
+                    usage={key: sum(s.usage.get(key, 0) for s in segments)
+                           for key in ('prompt_tokens', 'completion_tokens')},
+                    new_messages=[m for s in segments for m in s.new_messages], tool_checks=checks,
+                    attempts=[{'stop_reason': s.stop_reason, 'ok': s.ok, 'steps': s.steps,
+                               'active_ms': s.duration_ms, 'output': s.output,
+                               'supplementary_final': s.supplementary_final} for s in segments])
+                if budget:
+                    observed = inventory(self._rt, goal_data['participants'], agent_id)
+                    delivery, fallback = delivery_handoff(task_id, res, observed)
+                    res = dataclasses.replace(res, delivery=delivery,
+                        output=res.output + '\n\n' + fallback if res.ok else fallback)
+                goal_data['result'] = res
+            elif task_id.split('.')[0] in self._goal_records:
+                with self._lock:
+                    self._goal_records[task_id.split('.')[0]]['checks'].extend(res.tool_checks)
             # Still claimed, so no other task is writing to this workspace while it is saved.
             handoff = self._hand_off(agent_id, task_id, subject or text, res)
+            if kind == "subtask":
+                res = dataclasses.replace(res, output=res.output + handoff)
+            self._log_task(kind, agent_id, task_id, start, text, res, continuation=continuation is not None)
+            if kind == 'goal' and budget:
+                budget.freeze()
         finally:
             self._release(agent_id)
-        if kind == "subtask":  # the delegator needs to know where the work is; a human does not
-            res = dataclasses.replace(res, output=res.output + handoff)
-        self._log_task(kind, agent_id, task_id, start, text, res)
         return res
 
-    def _claim(self, agent_id: str) -> bool:
+    def _remember_segment(self, task_id, result):
+        self._goal_records[task_id]['segments'].append(result)
+        emit(self._on_trace, 'goal_segment_finish', self._goal_records[task_id]['agent_id'], task_id,
+             ok=result.ok, stop_reason=result.stop_reason, steps=result.steps)
+
+    def _recovery_prompt(self, task_id, instruction=None):
+        original = self._goal_records[task_id]
+        observed = inventory(self._rt, original['participants'], original['agent_id'])
+        selected, count = primary_files(observed['files'], limit=12)
+        files = '\n'.join(f"- {f['agent_id']}/{f['path']}" for f in selected)
+        if count > len(selected):
+            files += f'\n({count - len(selected)} additional unique paths omitted; inspect workspace if needed.)'
+        previous = original['segments'][-1] if original['segments'] else original.get('result')
+        notes = (f'Previous stop: {previous.stop_reason}.\nPrevious handoff: {previous.output[:400]}\n'
+                 if previous else '')
+        checks = [c for segment in original['segments'] for c in segment.tool_checks] + original['checks']
+        return (f"Continue the SAME original goal {task_id}.\nOriginal requirements:\n{original['text']}\n\n"
+                f"Actual available workspace files (not proof of acceptance):\n{files or '(none observed)'}\n\n"
+                + notes + f"Recent code/test observations: {[{'tool': c['tool'], 'ok': c['ok'], 'output': c['output'][:160]} for c in checks[-2:]]}\n"
+                + (f"Additional human instruction: {instruction}\n" if instruction else '')
+                + 'This is bounded recovery, not fresh research. Preserve completed files. Merge already '
+                  'saved teammate branches as needed, fill only remaining requirements, run one focused '
+                  'validation, submit/publish internally, then give a short final handoff. Do not delegate, '
+                  'browse, delete, or push remotely. Do not invent verification or requirements. If unable '
+                  'to finish, state exact limitations and actual saved paths.')
+
+    def _budget(self, task_id):
+        return self._budgets.get(task_id.split('.')[0])
+
+    def _claim(self, agent_id: str, budget=None) -> bool:
         """Wait in `agent_id`'s line until it is free and this ticket is first; False on timeout."""
         with self._free:
             line = self._lines.setdefault(agent_id, deque())
@@ -283,7 +421,8 @@ class Team:
             line.append(ticket)
             try:
                 ready = self._free.wait_for(lambda: agent_id not in self._busy and line[0] is ticket,
-                                            timeout=self.queue_timeout_s)
+                                            timeout=min(self.queue_timeout_s, budget.seconds_left())
+                                            if budget else self.queue_timeout_s)
                 if ready:
                     self._busy.add(agent_id)
                 return ready
@@ -297,7 +436,7 @@ class Team:
             self._free.notify_all()
 
     def _attempt(self, member: Member, task_id: str, prompt: str, *,
-                 fork: list[dict] | None = None) -> RunResult:
+                 fork: list[dict] | None = None, max_steps=None) -> RunResult:
         """Run one task on `member`, pausing for the human as often as it asks.
 
         With `fork`, the run continues from that conversation instead of the member's history
@@ -305,7 +444,14 @@ class Team:
         the conclusion back.
         """
         try:
-            res = member.agent.run(task_id, prompt, history=member.history if fork is None else fork)
+            with self._lock:
+                scope = self._goal_scopes.get(task_id.split('.')[0])
+                answers = [text for owner, text in self._human_answers
+                           if owner is None or scope is not None and owner == scope]
+            if answers:
+                prompt += '\n\nConfirmed human requirements in this scenario:\n' + '\n'.join(answers)
+            settings = {'max_steps': max_steps} if max_steps is not None else {}
+            res = member.agent.run(task_id, prompt, history=member.history if fork is None else fork, **settings)
             while res.waiting_for_human:
                 reply = self._ask(member.agent_id, res.suspension.request, task_id=task_id)
                 res = member.agent.resume(res.suspension, **reply)
@@ -321,7 +467,9 @@ class Team:
     def _ask(self, agent_id: str, request: HumanRequest, *, task_id: str | None = None) -> dict:
         try:
             with self._human_lock:
-                reply = self._human(agent_id, request) or {}
+                budget = self._budget(task_id) if task_id else None
+                with budget.human_wait() if budget else nullcontext():
+                    reply = self._human(agent_id, request) or {}
         except Exception:
             log.exception("human handler failed; treating it as no answer")
             emit(self._on_trace, "human_handler_error", agent_id, task_id,
@@ -330,16 +478,23 @@ class Team:
         answer = str(reply.get("answer") or "")
         if request.kind == "approval":
             return {"approved": bool(reply.get("approved")), "answer": answer}
+        if answer and answer != NO_HUMAN:
+            with self._lock:
+                scope = self._goal_scopes.get(task_id.split('.')[0]) if task_id else agent_id
+                self._human_answers.append((scope, request.prompt + '\nHuman answer: ' + answer))
         return {"answer": answer}
 
-    def _log_task(self, kind: str, agent_id: str, task_id: str, start: float, text: str, res: RunResult) -> None:
+    def _log_task(self, kind: str, agent_id: str, task_id: str, start: float, text: str, res: RunResult,
+                  continuation=False) -> None:
         emit(self._on_trace, "task_finish", agent_id, task_id, kind=kind, text=text,
              execution_ok=res.ok, stop_reason=res.stop_reason, output=res.output,
              wall_ms=int((time.time() - start) * 1000), active_ms=res.duration_ms,
-             usage=res.usage, new_messages=res.new_messages)
+             usage=res.usage, new_messages=res.new_messages,
+             continuation=continuation, delivery=res.delivery, attempts=res.attempts,
+             budget=self._budget(task_id).snapshot() if self._budget(task_id) else None)
         try:
             self._rt.log_event(
-                "task", kind, agent_id, task_id, start, ok=res.ok,
+                "task_update" if continuation else "task", kind, agent_id, task_id, start, ok=res.ok,
                 error_type=None if res.ok else res.stop_reason,
                 args=text, output=res.output, tokens=res.usage,
             )
@@ -387,6 +542,10 @@ class Team:
                     return _fail("permission_denied",
                                  f"{target} is waiting on you, directly or through a teammate, so waiting "
                                  f"for {target} would never end. Put what you need from them in your reply instead.")
+            budget = self._budget(ctx.task_id)
+            rejection = budget.assign(jobs) if budget else None
+            if rejection:
+                return _fail('goal_budget', rejection)
             self._waits.setdefault(ctx.agent_id, set()).update(names)
             planned = [(target, self._child_id(ctx.task_id), task) for target, task in jobs]
             if ctx.agent_id == self.lead:  # teammates may ask it questions while it waits
@@ -458,8 +617,11 @@ class Team:
             return (f"\n\n{agent_id}'s work could not be saved to the team repository "
                     f"({saved.error_type}): {saved.output}")
         if not res.ok:
-            return (f"\n\n{agent_id} ran out of {'time' if res.stop_reason == 'deadline' else 'steps'} "
-                    f"before finishing. Its unfinished work is on its branch; check it before "
+            reason = (f"ran out of {'time' if res.stop_reason == 'deadline' else 'steps'} before finishing"
+                      if res.stop_reason in {'max_steps', 'deadline'} else
+                      f'stopped before final delivery ({res.stop_reason})')
+            return (f"\n\n{agent_id} {reason}. "
+                    f"Its saved work is on its branch; check it before "
                     f'git_merge(branch="{agent_id}").')
         return (f"\n\n{agent_id}'s work is on its branch of the team repository; "
                 f'git_merge(branch="{agent_id}") brings it in.')
@@ -521,8 +683,8 @@ class Team:
 
     def _group_prompt(self, text: str) -> str:
         with self._lock:
-            earlier = self.group[-21:-1]  # the newest entry is the message being answered
-        lines = "\n".join(f"{who}: {_clip(what)}" for who, what in earlier)
+            earlier = self.group[-9:-1]  # keep eight prior entries; full trace stays on disk
+        lines = "\n".join(f"{who}: {_clip(what, 300)}" for who, what in earlier)
         context = f"Group chat so far:\n{lines}\n\n" if lines else ""
         return f"{context}New message in the group chat from the human:\n{text}"
 
