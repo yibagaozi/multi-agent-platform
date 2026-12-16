@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "title": "One-message automatic delivery regression, scripted model only",
+  "scenarios": [{
+    "id": "automatic-delivery-demo",
+    "lead": "lead",
+    "network": "off",
+    "inputs": "classroom-inputs",
+    "spec_overrides": {"max_steps": 2, "finalize_steps": 0, "deadline_s": 30},
+    "goal_policy": {"max_model_calls": 2, "reserve_calls": 0, "recovery_rounds": 1,
+                    "recovery_calls": 4, "recovery_seconds": 30, "final_response_calls": 1},
+    "members": [{"id": "lead", "title": "Local data reporter", "prompt": "Calculate the supplied CSV total and deliver checked Markdown and HTML files."}],
+    "tasks": [{"id": "single-request", "prompt": "Read inputs/observations.csv, calculate the sum of value and deliver analysis.md and report.html. Preserve the source data.",
+      "checks": [{"type": "file_contains", "agent_id": "lead", "path": "analysis.md", "text": "Total: 7"},
+                 {"type": "file_contains", "agent_id": "lead", "path": "report.html", "text": "Total: 7"}]}],
+    "offline_responses": {"lead": [
+      {"tool_calls": [{"id": "read-data", "name": "read_file", "args": {"path": "inputs/observations.csv"}}]},
+      {"tool_calls": [{"id": "write-calculation", "name": "write_file", "args": {"path": "calculate.py", "content": "import csv\nfrom pathlib import Path\nwith open('inputs/observations.csv', newline='') as f:\n    total = sum(int(row['value']) for row in csv.DictReader(f))\nassert total == 7\nPath('analysis.md').write_text(f'Total: {total}\\nSource: supplied observations.csv\\n', encoding='utf-8')\nPath('report.html').write_text(f'<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>CSV summary</title><h1>Total: {total}</h1><p>Source: supplied observations.csv</p></html>', encoding='utf-8')\nprint('Verified total:', total)\n"}}]},
+      {"tool_calls": [{"id": "run-calculation", "name": "run_python", "args": {"path": "calculate.py"}}]},
+      {"content": "Delivered analysis.md and report.html from the supplied CSV. calculate.py ran and asserted the total; original input retained."}
+    ]}
+  }]
+}

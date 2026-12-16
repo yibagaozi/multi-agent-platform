@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "title": "Offline classroom workflow fixture, not instructor answers",
+  "scenarios": [{
+    "id": "local-data-demo",
+    "lead": "lead",
+    "network": "off",
+    "inputs": "classroom-inputs",
+    "goal_policy": {"max_model_calls": 30, "reserve_calls": 4},
+    "members": [
+      {"id": "lead", "title": "Coordinator", "prompt": "Deliver the required local-data artifacts. Delegate calculations to analyst."},
+      {"id": "analyst", "title": "Analyst", "prompt": "Use supplied data and write checked results. Do not browse."}
+    ],
+    "tasks": [
+      {"id": "summary", "prompt": "Read inputs/observations.csv. Calculate the sum of value and write analysis.md with the result.",
+       "checks": [{"type": "file_contains", "path": "analysis.md", "text": "Total: 7"}]},
+      {"id": "presentation", "prompt": "Reuse the previous analysis and data to create report.html. Keep analysis.md available.",
+       "required_outputs": ["report.html"],
+       "checks": [{"type": "file_contains", "agent_id": "lead", "path": "report.html", "text": "Total: 7"},
+                  {"type": "file_contains", "agent_id": "lead", "path": "analysis.md", "text": "Total: 7"}]}
+    ],
+    "offline_responses": {
+      "lead": [
+        {"tool_calls": [{"id": "delegate-1", "name": "delegate", "args": {"assignments": [{"agent": "analyst", "task": "Read inputs/observations.csv and produce checked analysis.md containing the total of value."}]}}]},
+        {"tool_calls": [{"id": "merge-1", "name": "git_merge", "args": {"branch": "analyst"}}]},
+        {"content": "Merged checked analysis.md. No web requests used."},
+        {"tool_calls": [{"id": "read-previous", "name": "read_file", "args": {"path": "analysis.md"}}]},
+        {"tool_calls": [{"id": "html-early", "name": "write_file", "args": {"path": "report.html", "content": "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Local data summary</title><h1>Total: 7</h1><p>Source: supplied observations.csv. See analysis.md.</p></html>"}}]},
+        {"content": "Saved report.html and retained analysis.md from the preceding task. HTML content rule is checked independently."}
+      ],
+      "analyst": [
+        {"tool_calls": [{"id": "read-data", "name": "read_file", "args": {"path": "inputs/observations.csv"}}]},
+        {"tool_calls": [{"id": "write-check", "name": "write_file", "args": {"path": "calculate.py", "content": "import csv\nfrom pathlib import Path\nwith open('inputs/observations.csv', newline='') as f:\n    total = sum(int(row['value']) for row in csv.DictReader(f))\nPath('analysis.md').write_text(f'Total: {total}\\nSource: supplied observations.csv\\n', encoding='utf-8')\nassert total == 7\nprint('verified total', total)\n"}}]},
+        {"tool_calls": [{"id": "calculate", "name": "run_python", "args": {"path": "calculate.py"}}]},
+        {"content": "analysis.md generated from supplied CSV; calculate.py asserted total 7."}
+      ]
+    }
+  }]
+}

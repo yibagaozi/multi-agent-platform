@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mid Test · 任务工作台</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<aside class="sidebar">
+  <a class="brand" href="/">M<span>Mid Test<small>多 Agent 任务工作台</small></span></a>
+  <button id="new" class="secondary">＋ 新建会话</button>
+  <h2>最近会话</h2><nav id="history" aria-label="历史会话"></nav>
+  <div class="sidebar-note">本机运行 · 文件保存在本地<br>刷新页面可重新连接会话</div>
+</aside>
+<main>
+  <header><div><span class="eyebrow">WORKSPACE</span><h1 id="title">和你的团队一起完成任务</h1></div><span id="status" role="status">准备就绪</span></header>
+  <section id="setup" class="setup">
+    <div class="intro"><span class="tag">从对话到交付</span><h2>说出任务，<br>让团队开始协作。</h2><p>选择 Mid Test 场景，发送任务。实时查看回复，在这里回答追问，直接打开最终文件。</p></div>
+    <div class="config"><label>团队场景<select id="scenario"></select></label><label>起始任务<select id="task"></select></label><label>运行方式<select id="mode"><option value="live">真实模型 · Docker 沙箱</option><option value="offline">离线演示 · 不调用模型 API</option></select></label><label>单次任务共享调用额度<input id="goal-calls" type="number" min="2" max="1000" value="160"></label><label>每个 Agent 的调用额度<input id="agent-steps" type="number" min="2" max="300" value="60"></label><label class="check"><input type="checkbox" id="network">允许搜索与网页抓取</label><p class="muted">默认额外预留两轮自动补做，每轮最多20次调用；最终空回复最多补答1次。同一条任务内自动完成收尾。真实运行读取项目 .env，需要 Docker 和已有沙箱镜像。留空发送框即可执行所选任务。</p></div>
+  </section>
+  <section id="messages" aria-label="聊天记录" aria-live="polite"></section>
+  <div id="notice" role="alert" hidden></div>
+  <div id="question" hidden></div>
+  <form id="composer"><label class="sr-only" for="input">任务或回复内容</label><textarea id="input" rows="3" placeholder="输入你的任务，或留空开始所选 Mid Test…"></textarea><div class="compose-bar"><span id="hint">Enter 发送 · Shift + Enter 换行</span><div><button type="button" id="finish" class="secondary" hidden>结束会话</button><button id="send" type="submit">开始任务</button></div></div></form>
+</main>
+<aside class="results"><div class="result-heading"><h2>交付文件</h2><span id="file-count">0</span></div><p class="muted">每项任务保存后自动出现。HTML 可直接预览，所有文件均可下载。</p><input id="filter" type="search" placeholder="搜索文件名…" aria-label="搜索交付文件"><div id="files"><div class="empty">文件将在这里汇集<br><small>无需再去本地目录逐个查找</small></div></div><details><summary>执行动态</summary><div id="activity" role="log"></div></details></aside>
+<script src="/markdown.js" defer></script>
+<script src="/app.js" defer></script>
+</body></html>

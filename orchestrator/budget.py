@@ -1,0 +1,166 @@
+"""A single cooperative budget shared by every attempt under one goal."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import threading
+import time
+import math
+
+
+@dataclass(frozen=True)
+class GoalPolicy:
+    max_model_calls: int = 120
+    active_seconds: float = 600
+    reserve_calls: int = 8
+    max_subtasks: int = 6
+    max_dispatches_per_agent: int = 2
+    max_web_calls: int = 24
+    web_calls_per_agent: int = 8
+    recovery_rounds: int = 0  # raw API opt-in; evaluation profiles enable bounded repair
+    recovery_calls: int = 16
+    recovery_seconds: float = 120
+    final_response_calls: int = 0
+
+    def __post_init__(self):
+        for name in ('max_model_calls', 'reserve_calls', 'max_subtasks',
+                     'max_dispatches_per_agent', 'max_web_calls', 'web_calls_per_agent',
+                     'recovery_rounds', 'recovery_calls', 'final_response_calls'):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(name + ' must be a nonnegative integer')
+        if self.max_model_calls < 1 or self.reserve_calls >= self.max_model_calls:
+            raise ValueError('reserve_calls must be smaller than max_model_calls')
+        if isinstance(self.active_seconds, bool) or not math.isfinite(self.active_seconds) or self.active_seconds <= 0:
+            raise ValueError('active_seconds must be positive')
+        if self.recovery_rounds and self.recovery_calls < 2:
+            raise ValueError('recovery_calls must be at least two')
+        if isinstance(self.recovery_seconds, bool) or not math.isfinite(self.recovery_seconds) or self.recovery_seconds <= 0:
+            raise ValueError('recovery_seconds must be positive')
+        if self.final_response_calls > 1:
+            raise ValueError('At most one independent final-response call is allowed per goal')
+
+
+class GoalBudget:
+    def __init__(self, policy: GoalPolicy, owner: str, clock=time.monotonic):
+        self.policy, self.owner, self.clock = policy, owner, clock
+        self.started = clock()
+        self.calls = self.web_calls = self.subtasks = 0
+        self.targets, self.assignments = {}, {}
+        self.paused_at, self.paused = None, 0.0
+        self.phase, self.recoveries, self.recovery_used, self.final_calls = 'execution', 0, 0, 0
+        self.base_calls, self.recovery_started = 0, 0.0
+        self.frozen_at, self.idle = None, 0.0
+        self.lock = threading.RLock()
+
+    def _elapsed(self):
+        now = self.paused_at if self.paused_at is not None else self.frozen_at
+        return (self.clock() if now is None else now) - self.started - self.paused - self.idle
+
+    def freeze(self):
+        with self.lock:
+            if self.frozen_at is None:
+                self.frozen_at = self.clock()
+
+    def begin_recovery(self):
+        with self.lock:
+            if self.recoveries >= self.policy.recovery_rounds:
+                return False
+            if self.frozen_at is not None:
+                self.idle += self.clock() - self.frozen_at
+                self.frozen_at = None
+            self.recoveries += 1
+            self.phase, self.recovery_used = 'recovery', 0
+            self.recovery_started = self._elapsed()
+            return True
+
+    def take_final_call(self, owner_run):
+        with self.lock:
+            if not owner_run or self.final_calls >= self.policy.final_response_calls:
+                return False
+            self.final_calls += 1
+            self.calls += 1
+            return True
+
+    def seconds_left(self):
+        with self.lock:
+            if self.phase == 'recovery':
+                return max(0.0, self.policy.recovery_seconds - (self._elapsed() - self.recovery_started))
+            return max(0.0, self.policy.active_seconds - self._elapsed())
+
+    def remaining(self):
+        with self.lock:
+            return max(0, self.policy.recovery_calls - self.recovery_used) if self.phase == 'recovery' else max(0, self.policy.max_model_calls - self.base_calls)
+
+    def take_call(self, owner_run=False):
+        with self.lock:
+            if self.seconds_left() <= 0:
+                return 'goal_deadline'
+            if self.phase == 'recovery' and not owner_run:
+                return 'goal_budget'
+            floor = 0 if owner_run else self.policy.reserve_calls
+            if self.remaining() <= floor:
+                return 'goal_budget'
+            self.calls += 1
+            if self.phase == 'recovery':
+                self.recovery_used += 1
+            else:
+                self.base_calls += 1
+            return None
+
+    def take_web(self, agent_id):
+        with self.lock:
+            if self.phase == 'recovery':
+                return False
+            key = 'web:' + agent_id
+            count = self.targets.get(key, 0)
+            if self.web_calls >= self.policy.max_web_calls or count >= self.policy.web_calls_per_agent:
+                return False
+            self.web_calls += 1
+            self.targets[key] = count + 1
+            return True
+
+    def assign(self, jobs):
+        """Reserve accepted assignments atomically; retries share the same call budget."""
+        with self.lock:
+            if self.phase == 'recovery':
+                return 'Recovery is for the owner to integrate existing work; no new delegation is allowed.'
+            if self.seconds_left() <= 0 or self.remaining() <= self.policy.reserve_calls:
+                return 'Goal is closing: integrate saved work and deliver; do not delegate again.'
+            if self.subtasks + len(jobs) > self.policy.max_subtasks:
+                return 'Goal subtask limit reached. Use existing results; no fresh subtask budget is available.'
+            for agent, task in jobs:
+                key = (agent, ' '.join(task.casefold().split()))
+                if key in self.assignments:
+                    return 'This exact assignment was already dispatched; use its saved result instead of repeating it.'
+                if self.targets.get(agent, 0) >= self.policy.max_dispatches_per_agent:
+                    return f'{agent} has reached the per-goal dispatch limit. Integrate or report the limitation.'
+            for agent, task in jobs:
+                self.assignments[(agent, ' '.join(task.casefold().split()))] = True
+                self.targets[agent] = self.targets.get(agent, 0) + 1
+            self.subtasks += len(jobs)
+            return None
+
+    @contextmanager
+    def human_wait(self):
+        # Team serializes the human handler, so intervals cannot nest or overlap.
+        with self.lock:
+            self.paused_at = self.clock()
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.paused += self.clock() - self.paused_at
+                self.paused_at = None
+
+    def snapshot(self):
+        with self.lock:
+            return {'model_calls_used': self.calls, 'model_calls_left': self.remaining(),
+                    'active_seconds_left': round(self.seconds_left(), 2),
+                    'subtasks_used': self.subtasks, 'web_calls_used': self.web_calls,
+                    'human_wait_seconds': round(self.paused, 2),
+                    'phase': self.phase, 'base_model_calls': self.base_calls,
+                    'recovery_rounds_used': self.recoveries,
+                    'recovery_rounds_left': self.policy.recovery_rounds - self.recoveries,
+                    'recovery_calls_this_round': self.recovery_used,
+                    'final_response_calls_used': self.final_calls,
+                    'continuation_wait_seconds': round(self.idle, 2),
+                    'model_call_cap': self.policy.max_model_calls + self.policy.recovery_rounds * self.policy.recovery_calls + self.policy.final_response_calls}
