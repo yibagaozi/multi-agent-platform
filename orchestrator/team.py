@@ -58,7 +58,7 @@ from .contracts import RuntimeAPI, ToolResult
 from .roles import DEFAULT_TEAM, Role
 from .tracing import TraceCallback, emit
 from .budget import GoalBudget, GoalPolicy
-from .delivery import inventory, primary_files, handoff as delivery_handoff
+from .delivery import workspace_digest, inventory, primary_files, handoff as delivery_handoff
 from .continuation import is_continue
 
 log = logging.getLogger(__name__)
@@ -334,6 +334,7 @@ class Team:
             attempts = 1 + (self.subtask_retries if kind == "subtask" else 0)
             prompt = (self._recovery_prompt(task_id, continuation) if continuation is not None else
                       text + self._sync(agent_id, task_id, base))
+            before = workspace_digest(self._rt, agent_id) if budget and kind == 'subtask' else None
             for _ in range(attempts):
                 res = self._attempt(member, task_id, prompt,
                                     max_steps=budget.policy.recovery_calls if continuation is not None else None)
@@ -376,6 +377,11 @@ class Team:
             # Still claimed, so no other task is writing to this workspace while it is saved.
             handoff = self._hand_off(agent_id, task_id, subject or text, res)
             if kind == "subtask":
+                if budget and res.stop_reason in {'empty_final', 'max_steps'}:
+                    budget.note_interruption(agent_id)
+                if before is not None and before == workspace_digest(self._rt, agent_id):
+                    handoff += ('\nNo visible deliverable files changed during this assignment. '
+                                'If an edit was required, verify it and implement missing work before delivery.')
                 res = dataclasses.replace(res, output=res.output + handoff)
             self._log_task(kind, agent_id, task_id, start, text, res, continuation=continuation is not None)
             if kind == 'goal' and budget:

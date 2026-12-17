@@ -45,6 +45,7 @@ class GoalBudget:
         self.started = clock()
         self.calls = self.web_calls = self.subtasks = 0
         self.targets, self.assignments = {}, {}
+        self.interrupted = set()
         self.paused_at, self.paused = None, 0.0
         self.phase, self.recoveries, self.recovery_used, self.final_calls = 'execution', 0, 0, 0
         self.base_calls, self.recovery_started = 0, 0.0
@@ -118,6 +119,11 @@ class GoalBudget:
             self.targets[key] = count + 1
             return True
 
+    def note_interruption(self, agent):
+        """At most one extra assignment per interrupted worker, within the same goal."""
+        with self.lock:
+            self.interrupted.add(agent)
+
     def assign(self, jobs):
         """Reserve accepted assignments atomically; retries share the same call budget."""
         with self.lock:
@@ -131,8 +137,12 @@ class GoalBudget:
                 key = (agent, ' '.join(task.casefold().split()))
                 if key in self.assignments:
                     return 'This exact assignment was already dispatched; use its saved result instead of repeating it.'
-                if self.targets.get(agent, 0) >= self.policy.max_dispatches_per_agent:
-                    return f'{agent} has reached the per-goal dispatch limit. Integrate or report the limitation.'
+                allowed = self.policy.max_dispatches_per_agent
+                if allowed and agent in self.interrupted:
+                    allowed += 1
+                if self.targets.get(agent, 0) >= allowed:
+                    return (f'{agent} has reached the per-goal dispatch limit. Do not delegate again to this agent. '
+                            'Inspect the saved changes and implement missing edits yourself if permitted, or report gaps.')
             for agent, task in jobs:
                 self.assignments[(agent, ' '.join(task.casefold().split()))] = True
                 self.targets[agent] = self.targets.get(agent, 0) + 1

@@ -1,5 +1,7 @@
 """Deterministic handoff from files and tool observations, never an acceptance verdict."""
+import hashlib
 import os
+import stat
 from pathlib import Path
 
 
@@ -25,6 +27,30 @@ def inventory(runtime, members, owner, limit=200):
         except Exception as exc:
             errors.append({'agent_id': aid, 'error': str(exc)})
     return {'files': files, 'errors': errors, 'truncated': False}
+
+
+def workspace_digest(runtime, agent_id):
+    """Bound the handoff check. Unknown or partial scans never prove 'unchanged'."""
+    try:
+        observed = inventory(runtime, [agent_id], agent_id)
+        if observed['errors'] or observed['truncated']:
+            return None
+        root = Path(runtime.create_sandbox(agent_id).workspace_dir)
+        remaining = 16 * 1024 * 1024
+        hashes = {}
+        for item in observed['files']:
+            path = root / item['path']
+            if not stat.S_ISREG(path.lstat().st_mode) or item['size'] > remaining:
+                return None
+            with path.open('rb') as stream:
+                data = stream.read(remaining + 1)
+            remaining -= len(data)
+            if remaining < 0:
+                return None
+            hashes[item['path']] = hashlib.sha256(data).digest()
+        return hashes
+    except OSError:
+        return None
 
 
 def primary_files(files, limit=5):

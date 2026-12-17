@@ -165,6 +165,7 @@ class RunState:
     references: dict = field(default_factory=dict)
     written: list[str] = field(default_factory=list)
     final_only: bool = False
+    redirected_question: bool = False
     step_limit: int | None = None
 
 
@@ -239,6 +240,32 @@ def repeated_success(outcomes: list[ToolOutcome], limit: int) -> tuple[str, str]
         name, args, _ = keys.pop()
         return name, args
     return None
+
+
+def read_range(name, args):
+    if name == 'read_file':
+        return name, str(args.get('path')), str(args.get('start_line') or 1)
+    return name, str(args.get('id')), str(args.get('offset', 0))
+
+
+def repeated_reads(outcomes: list[ToolOutcome], limit: int) -> bool:
+    """Catch a second pass over identical pages, including alternating A/B/A/B."""
+    if limit < 1:
+        return False
+    pages = set()
+    repeats = 0
+    for item in reversed(outcomes):
+        if item.error_type == 'no_progress' or item.name == 'list_dir':
+            continue
+        if item.name not in {'read_file', 'read_evidence'} or not item.ok:
+            break
+        key = (read_range(item.name, item.args), item.output_fingerprint)
+        if key in pages:
+            repeats += 1
+            if repeats >= limit:
+                return True
+        pages.add(key)
+    return False
 
 
 class Agent:
@@ -343,6 +370,9 @@ class Agent:
             schemas = self._schemas
             if closing or budget and budget.phase == 'recovery':
                 schemas = [s for s in schemas if _tool_name(s) not in CLOSING_BLOCKED_TOOLS]
+            stalled = self.spec.context_chars and repeated_reads(state.outcomes, self.spec.max_repeat_successes)
+            if stalled:
+                schemas = [s for s in schemas if _tool_name(s) not in {'read_file', 'read_evidence'}]
             if state.final_only:
                 schemas = []
             messages = (compact_messages(state.messages, state.first_new, state.references,
@@ -356,6 +386,21 @@ class Agent:
                        'CLOSING: merge existing work, save required artifacts, perform one focused check and deliver.'
                        if closing else 'Write the smallest required artifact early, then improve it. Batch essential human questions. Keep temporary validation files; avoid optional cleanup.'))
 
+            if self.spec.context_chars and not state.final_only:
+                messages[0]['content'] += (
+                    '\nLarge files do not fit in chat. Avoid paging through whole files. Use run_python '
+                    'when available to locate relevant definitions and print short snippets, then patch '
+                    'in place and verify. When leading a team, delegate implementation early, before '
+                    'reading the implementation yourself. Preserve unrelated work. For extensions, '
+                    'use update_file with short unique anchors or run_python to patch one section '
+                    'at a time. Do not rewrite a whole large file in one tool call. '
+                    'Route clarification questions through ask_human or ask_pm when available. '
+                    'A final reply ends the task. Only send it after delivery or to report a blocker.')
+            if stalled and not state.final_only:
+                messages.append({'role': 'user', 'content': (
+                    'Execution control: repeated page scan detected. Stop scanning. Delegate now if '
+                    'appropriate and available, otherwise apply the requested change using a small '
+                    'script or a targeted edit. For analysis, summarize evidence already collected.')})
             state.steps += 1
             self._trace(state, "model_request", messages=messages, raw_messages=state.messages,
                         tools=schemas, step=state.steps, closing=closing,
@@ -391,6 +436,17 @@ class Agent:
             if resp.content:
                 state.last_text = resp.content
             if not resp.tool_calls:
+                # A conversational question never reaches the human handler. Give
+                # the goal owner one chance to route it, within the normal budget.
+                if (owner and self.spec.allow_ask_human and left > 1
+                        and not state.redirected_question and not state.written
+                        and (resp.content or '').rstrip().endswith(('?', '？'))):
+                    state.redirected_question = True
+                    state.messages.append({'role': 'user', 'content': (
+                        'Execution control: a prose question cannot pause this run. If input is needed, '
+                        'use ask_human now. Otherwise finish the requested work. Never assume approval. '
+                        'If already done, return the actual handoff and limitations.')})
+                    continue
                 return self._finish(state, start, True, "final_answer", resp.content or "")
             state.queued = list(resp.tool_calls)
 
@@ -412,17 +468,24 @@ class Agent:
 
     def _retry_final(self, state, start, budget, owner):
         """One independent, tool-free reply; never promote reasoning to a final answer."""
-        if budget and not budget.take_final_call(owner):
-            return self._finish(state, start, False, 'empty_final', self._stopped(state, 'empty_final'))
+        # A worker may spend one ordinary call, never the owner's reserved
+        # capacity or the separate goal-level supplementary response.
+        if budget:
+            allowed = budget.take_final_call(True) if owner else budget.take_call(False) is None
+            if not allowed:
+                return self._finish(state, start, False, 'empty_final', self._stopped(state, 'empty_final'))
         state.steps += 1
         state.final_only = True
         state.messages.append({'role': 'user', 'content':
             'The final reply had no usable answer. This is the sole supplementary response. '
             'Do not reason at length or request tools. Give a short user-facing handoff: actual saved '
             'paths, checks actually run and unresolved requirements. Do not claim acceptance.'})
+        # Use a short, independent handoff prompt instead of replaying the
+        # tool-heavy context that produced the empty answer.
         messages = compact_messages(state.messages, state.first_new, state.references, state.evidence,
-                                    max_chars=self.spec.context_chars or 24000,
-                                    result_chars=self.spec.tool_result_chars)
+                                    max_chars=min(self.spec.context_chars or 6000, 6000),
+                                    result_chars=min(self.spec.tool_result_chars, 350))
+        messages[-1]['content'] += '\nPaths observed in successful writes: ' + json.dumps(state.written)
         self._trace(state, 'model_request', messages=messages, raw_messages=state.messages,
                     tools=[], step=state.steps, closing=True, final_response_retry=True,
                     budget=budget.snapshot() if budget else None)
@@ -500,6 +563,13 @@ class Agent:
         if state.final_only:
             return _error('closing', 'Final response only: tool call was not executed. Report saved work and limitations.')
         if isinstance(args, str):  # B hands back arguments that were not valid JSON as the raw text
+            if self.spec.context_chars and len(args) > 4000 and name in {'write_file', 'update_file', 'run_python'}:
+                return _error('invalid_args',
+                              f'Invalid JSON ({len(args)} characters). Nothing ran. Do not resend the file. '
+                              'For an existing file use update_file on ONE short unique anchor, keeping '
+                              'the anchor in the replacement for later inserts. For a new file write a '
+                              'minimal skeleton first. Add one small section per call (under 2000 characters), '
+                              'then verify. Never overwrite previously working features.')
             return _error("invalid_args",
                           f"The arguments for `{name}` were not valid JSON, so it did not run: "
                           f"{args[:300]!r}. Send the call again with a JSON object. If a long "
@@ -507,6 +577,17 @@ class Agent:
         if not isinstance(args, dict):
             return _error("invalid_args", f"Arguments for `{name}` must be a JSON object.")
 
+        # Some providers still emit tools omitted from the current schema.
+        # Reject a stale page request, without blocking access to unseen pages.
+        if (name in {'read_file', 'read_evidence'} and self.spec.context_chars
+                and repeated_reads(state.outcomes, self.spec.max_repeat_successes)):
+            for prior in reversed(state.outcomes):
+                if prior.name not in {'read_file', 'read_evidence', 'list_dir'}:
+                    break
+                if prior.ok and prior.name == name and read_range(name, prior.args) == read_range(name, args):
+                    return _error('no_progress', 'This page was already returned. Do not scan the file again. '
+                                  'Delegate the change with a concrete brief now, or use a targeted edit '
+                                  'and test it. For a review, summarize findings and missing evidence.')
         if name == 'read_evidence' and self.spec.context_chars:
             eid, offset = args.get('id'), args.get('offset', 0)
             if not isinstance(eid, str) or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
@@ -514,7 +595,12 @@ class Agent:
             item = state.evidence.get(eid)
             if not item:
                 return _error('invalid_args', 'Unknown evidence ID in this attempt.')
-            return ToolResult(True, item['text'][offset:offset + 12000], None, 0)
+            size = min(12000, max(1, self.spec.context_chars // 2))
+            end = offset + size
+            page = item['text'][offset:end]
+            if end < len(item['text']):
+                page += f'\n[More: read_evidence id={eid} offset={end}]'
+            return ToolResult(True, page, None, 0)
         budget = self._budget_provider(task_id) if self._budget_provider else None
         if budget and budget.seconds_left() <= 0:
             return _error('goal_deadline', 'Goal time expired; this tool call was not executed.')

@@ -18,6 +18,15 @@ def compact_messages(messages, first_new, references, evidence, *, max_chars, re
         if names.get(message.get('tool_call_id')) == 'ask_human':
             continue
         content = str(message.get('content', ''))
+        # Let the model actually see the requested range. Previously a retrieved
+        # page became another head/tail excerpt with a new evidence id.
+        tool = names.get(message.get('tool_call_id'))
+        if tool == 'read_evidence':
+            continue
+        # Show a fresh file chunk in full when it fits. Older chunks use the
+        # normal compact representation so the current task stays in view.
+        if tool == 'read_file' and index == len(result) - 1 and len(content) <= max_chars // 2:
+            continue
         if len(content) > result_chars:
             eid = references[index]
             half = max(100, result_chars // 2)
