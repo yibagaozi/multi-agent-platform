@@ -49,7 +49,9 @@ def workspace_digest(runtime, agent_id):
                 return None
             hashes[item['path']] = hashlib.sha256(data).digest()
         return hashes
-    except OSError:
+    except Exception:
+        # A sandbox lookup can also fail after inventory (e.g. a stopped
+        # container). An observation must never interrupt handoff.
         return None
 
 

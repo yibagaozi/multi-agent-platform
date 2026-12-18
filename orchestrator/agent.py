@@ -27,6 +27,7 @@ from typing import Callable, Literal
 from .contracts import LLMResponse, RuntimeAPI, ToolResult
 from .tracing import TraceCallback, emit
 from .context import compact_messages
+from .progress import TaskProgress
 
 log = logging.getLogger(__name__)
 
@@ -224,6 +225,7 @@ class RunResult:
     attempts: list[dict] = field(default_factory=list)
     supplementary_final: bool = False
     forced_final: bool = False
+    progress: TaskProgress | None = None
 
     @property
     def waiting_for_human(self) -> bool:
@@ -847,6 +849,7 @@ class Agent:
             error_fingerprint=fingerprint,
             suspension=suspension,
             forced_final=forced_final,
+            progress=TaskProgress.from_outcomes(state.outcomes),
             tool_checks=[{'tool': item.name, 'ok': item.ok, 'error_type': item.error_type,
                           'output': item.output_excerpt, 'attempt_id': state.attempt_id}
                          for item in state.outcomes if item.name in {'run_tests', 'run_python'}],

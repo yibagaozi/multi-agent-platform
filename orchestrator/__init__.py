@@ -17,6 +17,7 @@ from .agent import (
 )
 from .contracts import LLMResponse, RuntimeAPI, ToolResult, load_runtime
 from .roles import DEFAULT_TEAM, DEV, PM, QA, Role, software_team
+from .progress import TaskProgress
 from .team import ASK_PM, DELEGATE, NO_HUMAN, Team, auto_human
 
 __all__ = [
@@ -40,6 +41,7 @@ __all__ = [
     "RuntimeAPI",
     "Suspension",
     "Team",
+    "TaskProgress",
     "ToolContext",
     "ToolOutcome",
     "ToolResult",

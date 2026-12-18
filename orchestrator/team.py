@@ -59,6 +59,7 @@ from .roles import DEFAULT_TEAM, Role
 from .tracing import TraceCallback, emit
 from .budget import GoalBudget, GoalPolicy
 from .delivery import workspace_digest, inventory, primary_files, handoff as delivery_handoff
+from .progress import TaskProgress
 from .continuation import is_continue
 
 log = logging.getLogger(__name__)
@@ -323,7 +324,7 @@ class Team:
         if not self._claim(agent_id, self._budget(task_id) if continuation is None else None):
             res = RunResult(False, "queue_timeout",
                             f"{agent_id} stayed busy for {self.queue_timeout_s:g} s, so this task never started.",
-                            0, 0, {"prompt_tokens": 0, "completion_tokens": 0})
+                            0, 0, {"prompt_tokens": 0, "completion_tokens": 0}, progress=TaskProgress())
             if kind == 'goal':
                 if continuation is not None:
                     res = dataclasses.replace(goal_data['result'], stop_reason='queue_timeout', output=res.output,
@@ -346,10 +347,19 @@ class Team:
             attempts = 1 + (self.subtask_retries if kind == "subtask" else 0)
             prompt = (self._recovery_prompt(task_id, continuation) if continuation is not None else
                       text + self._sync(agent_id, task_id, base))
-            before = workspace_digest(self._rt, agent_id) if budget and kind == 'subtask' else None
+            # Compare this actor's visible files after sync, across all retries
+            # and recoveries. Never count the delegator's incoming changes.
+            if continuation is None:
+                before = workspace_digest(self._rt, agent_id)
+                if kind == 'goal':
+                    goal_data['before'] = before
+            else:
+                before = goal_data.get('before')
+            attempt_facts = []
             for _ in range(attempts):
                 res = self._attempt(member, task_id, prompt,
                                     max_steps=budget.policy.recovery_calls if continuation is not None else None)
+                attempt_facts.append(res.progress)
                 # Only a failed model call is worth a fresh start. Out of time, out of steps
                 # or stuck would end the same way again.
                 if res.ok or res.stop_reason not in RETRYABLE:
@@ -368,6 +378,7 @@ class Team:
                                         max_steps=budget.policy.recovery_calls)
                     self._remember_segment(task_id, res)
                 segments = goal_data['segments']
+                attempt_facts = [segment.progress for segment in segments]
                 checks = [check for segment in segments for check in segment.tool_checks]
                 checks += goal_data['checks']
                 res = dataclasses.replace(res, steps=sum(s.steps for s in segments),
@@ -384,17 +395,25 @@ class Team:
                     delivery, fallback = delivery_handoff(task_id, res, observed)
                     res = dataclasses.replace(res, delivery=delivery,
                         output=res.output + '\n\n' + fallback if res.ok else fallback)
-                goal_data['result'] = res
             elif task_id.split('.')[0] in self._goal_records:
                 with self._lock:
                     self._goal_records[task_id.split('.')[0]]['checks'].extend(res.tool_checks)
             # Still claimed, so no other task is writing to this workspace while it is saved.
-            handoff = self._hand_off(agent_id, task_id, subject or text, res)
+            saved = self._save(agent_id, task_id, subject or text) if _keeps_work(res) else None
+            progress = TaskProgress.combine(attempt_facts)
+            progress.compare_workspace(before, workspace_digest(self._rt, agent_id))
+            progress.branch_saved = saved is not None and saved.ok
+            if saved is not None and not saved.ok:
+                progress.branch_error = saved.output[:1000] or saved.error_type
+            res = dataclasses.replace(res, progress=progress)
+            if kind == 'goal':
+                goal_data['result'] = res
             if kind == "subtask":
+                handoff = self._hand_off(agent_id, res, saved)
                 if budget and (res.supplementary_final or _loop_stuck(res)
                                or res.stop_reason in {'empty_final', 'max_steps', 'deadline'}):
                     budget.note_interruption(agent_id)
-                if before is not None and before == workspace_digest(self._rt, agent_id):
+                if budget and progress.changed_paths == []:
                     handoff += ('\nNo visible deliverable files changed during this assignment. '
                                 'If an edit was required, verify it and implement missing work before delivery.')
                 res = dataclasses.replace(res, output=res.output + handoff)
@@ -548,6 +567,9 @@ class Team:
 
     def _log_task(self, kind: str, agent_id: str, task_id: str, start: float, text: str, res: RunResult,
                   continuation=False) -> None:
+        if res.progress is not None:
+            emit(self._on_trace, "task_progress", agent_id, task_id, kind=kind,
+                 continuation=continuation, progress=dataclasses.asdict(res.progress))
         emit(self._on_trace, "task_finish", agent_id, task_id, kind=kind, text=text,
              execution_ok=res.ok, stop_reason=res.stop_reason, output=res.output,
              wall_ms=int((time.time() - start) * 1000), active_ms=res.duration_ms,
@@ -639,6 +661,12 @@ class Team:
                 self._waits[ctx.agent_id].difference_update(names)
                 waiting = self._waiting.pop(ctx.task_id, None)
 
+        # Keep all actors' facts ahead of any long narrative. The unprofiled
+        # API retains its existing delegation text for scripted clients.
+        if budget:
+            headers = [res.progress.header(target) for target, _, res in results if res.progress is not None]
+            if headers:
+                parts.insert(0, "\n".join(headers))
         for target, sub_id, res in results:
             if res.supplementary_final:
                 parts.append(f"{target} returned only a supplementary summary for {sub_id}. "
@@ -673,11 +701,10 @@ class Team:
                 notes.append(f"{base}'s branch could not be merged into yours ({res.error_type}): {res.output}")
         return "".join(f"\n\nNote: {note}" for note in notes)
 
-    def _hand_off(self, agent_id: str, task_id: str, subject: str, res: RunResult) -> str:
-        """Save the agent's work once its task ends. Returns a note for whoever delegated it."""
-        if not _keeps_work(res):
+    def _hand_off(self, agent_id: str, res: RunResult, saved: ToolResult | None) -> str:
+        """Describe the final branch save for whoever delegated this work."""
+        if saved is None:
             return f"\n\n{agent_id}'s changes from this task were not saved to its branch."
-        saved = self._save(agent_id, task_id, subject)
         if not saved.ok:
             return (f"\n\n{agent_id}'s work could not be saved to the team repository "
                     f"({saved.error_type}): {saved.output}")
