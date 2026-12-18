@@ -4,6 +4,7 @@ import time
 import pytest
 
 from orchestrator import ASK_HUMAN, ASK_PM, DELEGATE, NO_HUMAN, RunResult, Team, software_team
+from orchestrator.budget import GoalPolicy
 from orchestrator.cli import handle
 from orchestrator.team import NO_RESULT_YET, _commit_message, _fork, _keeps_work, _reaches, _recent
 from tests.fakes import ALL_TOOLS, FakeRuntime, call, fail, ok, say
@@ -328,6 +329,25 @@ def test_developer_question_is_answered_by_the_pm(tmp_path):
     assert [e[0] for e in task_events(rt)] == ["subtask", "goal"]  # a question is not a task
 
 
+@pytest.mark.parametrize("answer", ["I'll merge your branch once dev-2 finishes.", "I'll merge your branch."])
+def test_pm_can_answer_with_a_commitment_during_delegation(tmp_path, answer):
+    rt, team = make([delegate(("dev-1", "build the API")), call(ASK_PM, {"question": "Who will merge?"}),
+                     say(answer), say("API ready"), say("Delivered")], tmp_path, goal_policy=GoalPolicy())
+    assert team.assign("build").ok
+    assert last_message(rt, 3) == answer and len(rt.chat_calls) == 5
+    assert f"You answered: {answer}" in last_message(rt, 4)
+
+
+@pytest.mark.parametrize("supplement", [False, True])
+def test_pm_consultation_outside_delegation_can_answer_on_last_call(tmp_path, supplement):
+    answer = "I'll test your code."
+    replies = [call(ASK_PM, {"question": "Who tests?"})] + ([say("")] if supplement else []) + [say(answer), say("ok")]
+    rt, team = make(replies, tmp_path, spec_overrides={"finalize_steps": 1, "final_response_retries": 1})
+    team.members["pm"].agent.spec.max_steps = 1
+    assert team.direct_message("dev-1", "implement").ok
+    assert last_message(rt, -1) == answer
+
+
 def test_pm_answers_a_question_with_its_plan_in_view(tmp_path):
     scripts = {
         "pm": [delegate(("dev-1", "write parser.py; call load_config()"),
@@ -464,6 +484,14 @@ def test_finished_or_out_of_budget_work_is_saved(stop, kept):
     assert _keeps_work(result(False, stop)) == kept
 
 
+@pytest.mark.parametrize("fingerprint, kept", [("read:no_progress", True), ("write:no_progress", True),
+                                               ("run_tests:runtime_error:abcd1234", False), (None, False)])
+def test_loop_stuck_work_is_saved_but_other_stuck_is_not(fingerprint, kept):
+    # Rejected loop calls never ran, so the workspace still holds the last successful edits.
+    res = RunResult(False, "stuck", "", 0, 0, {}, error_fingerprint=fingerprint)
+    assert _keeps_work(res) == kept
+
+
 def test_subtask_out_of_steps_is_saved_and_not_retried(tmp_path):
     rt, team = make([delegate(("dev-1", "a")), call("read_file", {"path": "x"}), say("reporting")],
                     tmp_path, spec_overrides={"max_steps": 1})
@@ -473,6 +501,67 @@ def test_subtask_out_of_steps_is_saved_and_not_retried(tmp_path):
     assert len(calls_by(rt, "dev-1")) == 1  # no second attempt
     assert [t for a, t, name, _ in git_log(rt) if a == "dev-1" and name == "git_submit"] == ["t-1.1"]
     assert "dev-1 ran out of steps before finishing" in last_message(rt, 2)
+
+
+def test_subtask_ending_in_intent_keeps_work_and_records_interruption(tmp_path):
+    rt, team = make([delegate(("dev-1", "edit")), call("write_file", {"path": "draft"}),
+                     say("Let me fix the script."), say("Partial delivery")],
+                    tmp_path, goal_policy=GoalPolicy(recovery_rounds=1), spec_overrides={"finalize_steps": 1})
+    team.members["dev-1"].agent.spec.max_steps = 2
+    assert team.assign("go").ok
+    assert task_events(rt)[0] == ("subtask", "t-1.1", "dev-1", False, "max_steps")
+    assert team._budgets["t-1"].interrupted == {"dev-1"}
+    assert [t for a, t, name, _ in git_log(rt) if a == "dev-1" and name == "git_submit"] == ["t-1.1"]
+    assert "dev-1 ran out of steps" in last_message(rt, 3)
+
+
+def test_intent_at_step_cap_recovers_and_delivers(tmp_path):
+    rt, team = make([call("read_file", {"path": "a"}), say("Let me start by revising the draft."),
+                     call("write_file", {"path": "draft", "content": "done"}), say("Saved draft")],
+                    tmp_path, goal_policy=GoalPolicy(recovery_rounds=1, final_response_calls=1),
+                    spec_overrides={"max_steps": 2, "finalize_steps": 1, "final_response_retries": 1})
+    result = team.assign("write")
+    assert result.ok and result.output.startswith("Saved draft")
+    assert [a["stop_reason"] for a in result.attempts] == ["max_steps", "final_answer"]
+    assert team._budgets["t-1"].final_calls == 0
+    assert [name for name, _, _ in own_calls(rt)] == ["read_file", "write_file"]
+
+
+def test_stalled_local_final_gets_one_verification_round(tmp_path):
+    scan = [call("read_file", {"path": p}) for p in "ababaa"]
+    rt, team = make(scan + [say("Summary")] + scan + [say("Verified")], tmp_path,
+                    goal_policy=GoalPolicy(recovery_rounds=2, recovery_calls=7),
+                    spec_overrides={"max_steps": 7, "finalize_steps": 1, "context_chars": 16000})
+    result = team.assign("review")
+    assert result.ok and result.output.startswith("Verified") and len(result.attempts) == 2
+    assert result.attempts[0]["ok"] and result.attempts[0]["forced_final"]
+    assert "If every requirement is already satisfied" in last_message(rt, 7)
+    assert team._budgets["t-1"].recoveries == 1
+    data = team._goal_records["t-1"]
+    assert not team._can_recover(data, data["segments"][0])
+
+
+@pytest.mark.parametrize("clean", [True, False])
+def test_clean_local_final_and_stalled_shared_final_do_not_recover(tmp_path, clean):
+    paths = "abcdef" if clean else "ababaa"
+    rt, team = make([call("read_file", {"path": p}) for p in paths] + [say("Verified")], tmp_path,
+                    goal_policy=GoalPolicy(max_model_calls=30 if clean else 7, reserve_calls=0, recovery_rounds=1),
+                    spec_overrides={"max_steps": 7 if clean else 20, "finalize_steps": 1, "context_chars": 16000})
+    result = team.assign("review")
+    assert result.ok and not result.forced_final and len(result.attempts) == 1
+    assert rt.chat_calls[-1]["tools"] is None and team._budgets["t-1"].recoveries == 0
+
+
+def test_editorial_signoff_routes_to_unattended_human_then_continues(tmp_path):
+    prose = ("1. Which detector?\n2. Live test?\n3. Which campus?\n4. Target length?\n\n"
+             "My instinct is a broad category. But I'd like your sign-off before I brief the team.")
+    rt, team = make([say(prose), call(ASK_HUMAN, {"question": "Which scope?"}),
+                     call("write_file", {"path": "report.md", "content": "report"}), say("Saved report.md")],
+                    tmp_path, goal_policy=GoalPolicy())
+    result = team.assign("investigate")
+    assert result.ok and result.steps == 4
+    assert "use ask_human now" in last_message(rt, 1) and last_message(rt, 2) == NO_HUMAN
+    assert [name for name, _, _ in own_calls(rt)] == ["write_file"]
 
 
 def test_crash_costs_one_task_not_the_session(tmp_path):

@@ -17,6 +17,8 @@ import copy
 import hashlib
 import json
 import logging
+import posixpath
+import re
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -56,6 +58,22 @@ CUT_OFF_NOTICE = (
     "Your last reply was empty or cut off at the length limit, so nothing was done. Reply "
     "again, briefly: call a tool, or give a short final answer. Write a long file in parts."
 )
+
+STALLED_NOTICE = (
+    "Execution control: repeated page scan detected. Read only unseen ranges. Delegate now if "
+    "appropriate and available, otherwise apply the requested change using a small "
+    "script or a targeted edit. For analysis, summarize evidence already collected."
+)
+
+READ_TOOLS = frozenset({"read_file", "read_evidence"})
+WORKSPACE_MUTATORS = frozenset({
+    "write_file", "update_file", "run_python", "run_tests", "git_merge", "git_sync", "delete_file"
+})
+READ_HISTORY_RESETS = WORKSPACE_MUTATORS - {"run_python"}
+SCAN_NEUTRAL = frozenset({"list_dir", ASK_HUMAN})
+WRITE_RESET_TOOLS = frozenset({
+    "run_python", "run_tests", "delegate", "ask_pm", "git_merge", "git_publish"
+})
 
 ASK_HUMAN_SCHEMA = {
     "type": "function",
@@ -135,6 +153,15 @@ class ToolOutcome:
     error_type: str | None
     output_fingerprint: str = ""
     output_excerpt: str = ""
+    turn: int = 0
+    msg_index: int = -1
+    seen_full: bool = True
+    output_len: int = 0
+    retried_truncated: bool = False
+
+    @property
+    def repeat_eligible(self) -> bool:
+        return self.seen_full or self.retried_truncated
 
 
 @dataclass
@@ -167,6 +194,10 @@ class RunState:
     final_only: bool = False
     redirected_question: bool = False
     step_limit: int | None = None
+    write_counts: dict[str, int] = field(default_factory=dict)
+    nudged_intent: bool = False
+    stall_notices: int = 0
+    pm_consultation: bool = False
 
 
 @dataclass
@@ -192,6 +223,7 @@ class RunResult:
     delivery: dict = field(default_factory=dict)
     attempts: list[dict] = field(default_factory=list)
     supplementary_final: bool = False
+    forced_final: bool = False
 
     @property
     def waiting_for_human(self) -> bool:
@@ -211,24 +243,112 @@ def error_fingerprint(outcome: ToolOutcome) -> str | None:
     return f"{outcome.name}:{outcome.error_type}:{digest}"
 
 
+def _norm_path(path: object) -> str:
+    return posixpath.normpath(str(path).replace("\\", "/"))
+
+
+def _evidence_detail(name: str, args: object) -> str:
+    if not isinstance(args, dict):
+        return ""
+    for key in ("path", "url", "query", "branch"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return " ".join(val.split())[:40]
+    return ""
+
+
+def _group_turns(outcomes: list[ToolOutcome]) -> list[list[ToolOutcome]]:
+    turns: list[list[ToolOutcome]] = []
+    last_key: int | None = None
+    for idx, item in enumerate(outcomes):
+        key = item.turn if item.turn > 0 else -(idx + 1)
+        if turns and key == last_key:
+            turns[-1].append(item)
+        else:
+            turns.append([item])
+            last_key = key
+    return turns
+
+
 def repeated_error(outcomes: list[ToolOutcome], limit: int) -> str | None:
     """Return the fingerprint if the last `limit` tool calls are the same failure, else None.
 
     "In a row" is what separates being stuck from debugging: a model that edits a file
     between two failing test runs breaks the streak; one that just re-runs does not.
-    A limit below 1 disables the check.
+    Read/write `no_progress` rejections are counted per stalled turn rather than per call
+    within a parallel batch. A limit below 1 disables the check.
     """
-    if limit < 1 or len(outcomes) < limit:
+    if limit < 1 or not outcomes:
         return None
-    tail = {error_fingerprint(o) for o in outcomes[-limit:]}
+    turns = _group_turns(outcomes)
+    last_turn_idx = len(turns) - 1
+
+    # Read no_progress: count stalled turns (at most +1 per turn). Only genuine progress
+    # resets the counter. A script alone doesn't prove the page changed. The
+    # next read is allowed through and its fingerprint decides that.
+    seen_pages: set[tuple[tuple[str, str, str], str]] = set()
+    read_stalled = 0
+    write_stalled = 0
+    for idx, batch in enumerate(turns):
+        is_current = idx == last_turn_idx
+        read_progress = False
+        write_progress = False
+        has_read_reject = False
+        has_write_reject = False
+        for item in batch:
+            if item.error_type == "no_progress" and item.name in READ_TOOLS:
+                has_read_reject = True
+                continue
+            if item.error_type == "no_progress" and item.name == "write_file":
+                has_write_reject = True
+                continue
+            if not item.ok:
+                continue
+            if item.name == "list_dir":
+                continue
+            if item.name in READ_TOOLS:
+                if item.output_len > 0 or not item.output_fingerprint:
+                    key = (read_range(item.name, item.args), item.output_fingerprint)
+                    if is_current or item.repeat_eligible:
+                        if key not in seen_pages:
+                            read_progress = True
+                        if item.repeat_eligible:
+                            seen_pages.add(key)
+            else:
+                if item.name not in {ASK_HUMAN, 'run_python'}:
+                    read_progress = True
+                write_progress = True
+                if item.name in READ_HISTORY_RESETS:
+                    seen_pages.clear()
+        if read_progress:
+            read_stalled = 0
+        elif has_read_reject:
+            read_stalled += 1
+        if write_progress:
+            write_stalled = 0
+        elif has_write_reject:
+            write_stalled += 1
+
+    if read_stalled >= limit:
+        return "read:no_progress"
+    if write_stalled >= limit:
+        return "write:no_progress"
+
+    if len(outcomes) < limit:
+        return None
+    tail_outcomes = outcomes[-limit:]
+    if any(o.error_type == "no_progress" and o.name in (READ_TOOLS | {"write_file"}) for o in tail_outcomes):
+        return None
+    tail = {error_fingerprint(o) for o in tail_outcomes}
     if len(tail) == 1 and None not in tail:
         return tail.pop()
     return None
 
 
 def repeated_success(outcomes: list[ToolOutcome], limit: int) -> tuple[str, str] | None:
-    """Ignore suppressed calls; a different action/result permits verification again."""
-    actual = [item for item in outcomes if item.error_type != "no_progress"]
+    """Ignore suppressed calls and unshown truncated reads; a different action/result permits verification again."""
+    actual = [item for item in outcomes
+              if item.error_type != "no_progress" and (item.seen_full or item.name not in READ_TOOLS)]
     if limit < 1 or len(actual) < limit:
         return None
     tail = actual[-limit:]
@@ -244,28 +364,107 @@ def repeated_success(outcomes: list[ToolOutcome], limit: int) -> tuple[str, str]
 
 def read_range(name, args):
     if name == 'read_file':
-        return name, str(args.get('path')), str(args.get('start_line') or 1)
+        line = args.get('start_line')
+        if line is None or (type(line) is int and line < 1):
+            line = 1
+        return name, _norm_path(args.get('path')), str(line)
     return name, str(args.get('id')), str(args.get('offset', 0))
 
 
+def _scan_neutral(item: ToolOutcome) -> bool:
+    return item.name in SCAN_NEUTRAL or item.error_type in {'no_progress', 'research_budget', 'invalid_args'}
+
+
+def _retried_truncated(outcomes: list[ToolOutcome], current: ToolOutcome) -> bool:
+    """A crowded batch can truncate a page that was previously shown intact."""
+    target = read_range(current.name, current.args)
+    for prior in reversed(outcomes):
+        if prior.ok and prior.name in READ_HISTORY_RESETS:
+            break
+        if (prior.turn < current.turn and prior.ok and prior.name == current.name
+                and prior.output_fingerprint == current.output_fingerprint
+                and read_range(prior.name, prior.args) == target):
+            return True
+    return False
+
+
 def repeated_reads(outcomes: list[ToolOutcome], limit: int) -> bool:
-    """Catch a second pass over identical pages, including alternating A/B/A/B."""
+    """Catch a second pass over identical seen pages, including alternating A/B/A/B."""
     if limit < 1:
         return False
-    pages = set()
-    repeats = 0
+    reads = []
     for item in reversed(outcomes):
-        if item.error_type == 'no_progress' or item.name == 'list_dir':
+        if _scan_neutral(item) or item.name == 'run_python':
             continue
-        if item.name not in {'read_file', 'read_evidence'} or not item.ok:
+        if item.name not in READ_TOOLS or not item.ok:
             break
-        key = (read_range(item.name, item.args), item.output_fingerprint)
-        if key in pages:
+        if not item.repeat_eligible:
+            continue
+        reads.append(item)
+    seen = set()
+    repeats = total_repeats = 0
+    for item in reversed(reads):
+        # The first prioritized retry can establish a baseline even if still
+        # abbreviated. Only another eligible copy counts against that baseline.
+        pair = (read_range(item.name, item.args), item.output_fingerprint)
+        if pair in seen:
             repeats += 1
-            if repeats >= limit:
-                return True
-        pages.add(key)
-    return False
+            total_repeats += 1
+        elif item.output_len > 0:
+            repeats = 0
+        seen.add(pair)
+    return repeats >= limit or total_repeats >= 2 * limit
+
+
+_ACTION_INTENT = re.compile(
+    r"^(?:(?:let me|(?:(?:next|now),?\s+)?i(?:['’]ll| will))\s+"
+    r"(?:(?:now|first)\s+)?(?:start by\s+)?"
+    r"(?:read(?:ing)?|check(?:ing)?(?!\s+again\b)|inspect(?:ing)?|look(?:ing)?|open(?:ing)?|"
+    r"revis(?:e|ing)|edit(?:ing)?|updat(?:e|ing)|fix(?:ing)?|writ(?:e|ing)|creat(?:e|ing)|"
+    r"implement(?:ing)?|run(?:ning)?|test(?:ing)?|delegat(?:e|ing)|merg(?:e|ing)|verif(?:y|ying))\b"
+    r"|(?:接下来[，,]?我会|我接下来会|我会?先|让我先?)(?:读取?|查看|检查|修改|编写|实现|运行|测试)(?!了|过))",
+    re.I,
+)
+
+
+def _is_intent_only(text: str) -> bool:
+    """Only a pending action in the closing sentence invalidates a handoff."""
+    tail = re.split(r'(?<=[.!?])\s+|(?<=[。！？])|\n+', text.strip().rstrip('*。！？'))[-1]
+    tail = tail.lstrip('>*- \t')
+    action = _ACTION_INTENT.match(tail)
+    if not action or re.match(r'\s*[:：]\s*\S', tail[action.end():]):
+        return False
+    return not re.search(
+        r"\b(?:if (?:you|needed|necessary|requested|desired)|unless|notify|happy to|glad to"
+        r"|once|when|after|later|in a follow-up)\b|如果|如需|若需|待|等", tail, re.I)
+
+
+_QUESTION_MARK = re.compile(r"""[?？](?=\s|$|["'”’)\]*])""")
+_DECISION_REQUEST = re.compile(
+    r"\b(?:like|need|await(?:ing)?|want)\s+your\s+(?:sign-?off|approval|confirmation|go-ahead|decision)\b"
+    r"|\bplease confirm\b.*?\bbefore\b|确认后再|批准后再|等[你您](?:确认|批准|拍板)"
+    r"|请您?确认(?:是否|用哪|选题|方案|方向|范围|后再|再)",
+    re.I,
+)
+_OPTIONAL_FOLLOWUP = re.compile(
+    r"需要我|还需要|要不要我|\b(?:would you like|do you want me|let me know if you(?:['’]d| would) like"
+    r"|if you need any|anything else)\b", re.I,
+)
+
+
+def _needs_human_redirect(text: str, outcomes: list[ToolOutcome]) -> bool:
+    if any(o.ok and o.name == 'git_publish' for o in outcomes):
+        return False
+    has_work = any(o.ok and o.name in {'run_python', 'delegate', 'git_merge'} for o in outcomes)
+    paragraph = re.split(r'\n\s*\n', text.strip())[-1]
+    if _DECISION_REQUEST.search(paragraph) or (
+            re.search(r'\bbefore I (?:proceed|brief|start|delegate|implement|write|draft)\b', paragraph, re.I)
+            and re.search(r'\b(?:approve|sign-?off|confirm|go-ahead|your call)\b', paragraph, re.I)):
+        return True
+    if has_work and _OPTIONAL_FOLLOWUP.search(paragraph):
+        return False
+    return bool(_QUESTION_MARK.search(paragraph) or
+                (not has_work and len(_QUESTION_MARK.findall(text[-800:])) >= 2))
 
 
 class Agent:
@@ -290,11 +489,11 @@ class Agent:
         self._b_tools, self._all_tools, self._schemas = self._build_toolset()
 
     def run(self, task_id: str, user_input: str, history: list[dict] | None = None, *,
-            max_steps: int | None = None) -> RunResult:
+            max_steps: int | None = None, pm_consultation: bool = False) -> RunResult:
         start = self._clock()
         messages = [self._system_message(user_input), *(history or [])]
-        state = RunState(self.spec.agent_id, task_id, messages, first_new=len(messages))
-        state.step_limit = max_steps
+        state = RunState(self.spec.agent_id, task_id, messages, first_new=len(messages),
+                         step_limit=max_steps, pm_consultation=pm_consultation)
         messages.append({"role": "user", "content": user_input})
         self._trace(state, "agent_start", messages=messages)
         return self._drive(state, start)
@@ -325,6 +524,7 @@ class Agent:
                 "Carry on without it, or explain why it is needed.",
             )
         self._record(state, req.call_id, req.tool, req.args, result)
+        state.write_counts.clear()
         return self._drive(state, start)
 
     # --- the loop ------------------------------------------------------------------------
@@ -347,6 +547,10 @@ class Agent:
                     log.warning("%s/%s stuck on %s", state.agent_id, state.task_id, fingerprint)
                     output = (f"Stopped: `{last.name}` failed with {last.error_type} "
                               f"{n} times in a row with the same arguments.")
+                    if fingerprint == 'read:no_progress':
+                        output = f'Stopped: {n} repeated page requests made no progress.'
+                    elif fingerprint == 'write:no_progress':
+                        output = f'Stopped: {n} repeated full-file rewrites made no progress.'
                     return self._finish(state, start, False, "stuck", output, fingerprint=fingerprint)
 
             limit = state.step_limit if state.step_limit is not None else self.spec.max_steps
@@ -363,31 +567,27 @@ class Agent:
                 if stopped:
                     return self._finish(state, start, False, stopped, self._stopped(state, stopped))
             left = limit - state.steps
+            local_last = left == 1
             if budget:
-                left = min(left, budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls))
+                shared_left = budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls)
+                local_last = local_last and shared_left > 1
+                left = min(left, shared_left)
             closing = bool(self.spec.finalize_steps and left <= self.spec.finalize_steps)
             state.final_only = bool(self.spec.finalize_steps and left <= 1)
             schemas = self._schemas
             if closing or budget and budget.phase == 'recovery':
                 schemas = [s for s in schemas if _tool_name(s) not in CLOSING_BLOCKED_TOOLS]
-            stalled = self.spec.context_chars and repeated_reads(state.outcomes, self.spec.max_repeat_successes)
-            if stalled:
-                schemas = [s for s in schemas if _tool_name(s) not in {'read_file', 'read_evidence'}]
             if state.final_only:
                 schemas = []
-            messages = (compact_messages(state.messages, state.first_new, state.references,
-                         state.evidence, max_chars=self.spec.context_chars,
-                         result_chars=self.spec.tool_result_chars)
-                        if self.spec.context_chars else copy.deepcopy(state.messages))
+            sys_extra = ''
             if self.spec.finalize_steps or budget:
-                messages[0]['content'] += ('\nExecution control: ' + json.dumps(budget.snapshot() if budget else {})
+                sys_extra += ('\nExecution control: ' + json.dumps(budget.snapshot() if budget else {})
                     + f'; calls left for this attempt including this call: {left}. '
                     + ('FINAL RESPONSE ONLY. State actual artifacts, checks and limitations.' if state.final_only else
                        'CLOSING: merge existing work, save required artifacts, perform one focused check and deliver.'
                        if closing else 'Write the smallest required artifact early, then improve it. Batch essential human questions. Keep temporary validation files; avoid optional cleanup.'))
-
             if self.spec.context_chars and not state.final_only:
-                messages[0]['content'] += (
+                sys_extra += (
                     '\nLarge files do not fit in chat. Avoid paging through whole files. Use run_python '
                     'when available to locate relevant definitions and print short snippets, then patch '
                     'in place and verify. When leading a team, delegate implementation early, before '
@@ -396,11 +596,66 @@ class Agent:
                     'at a time. Do not rewrite a whole large file in one tool call. '
                     'Route clarification questions through ask_human or ask_pm when available. '
                     'A final reply ends the task. Only send it after delivery or to report a blocker.')
-            if stalled and not state.final_only:
-                messages.append({'role': 'user', 'content': (
-                    'Execution control: repeated page scan detected. Stop scanning. Delegate now if '
-                    'appropriate and available, otherwise apply the requested change using a small '
-                    'script or a targeted edit. For analysis, summarize evidence already collected.')})
+            if state.written and (self.spec.context_chars or self.spec.finalize_steps or budget):
+                shown_paths = state.written[-12:]
+                written_json = json.dumps(shown_paths, ensure_ascii=False)
+                if len(written_json) > 300:
+                    written_json = written_json[:297] + '...]'
+                extra_note = (f' (+{len(state.written) - len(shown_paths)} earlier)'
+                              if len(state.written) > len(shown_paths) else '')
+                sys_extra += f'\nFiles already written in this attempt{extra_note}: {written_json}.'
+
+            # Keep scan history across scripts, but warn only in response to a read.
+            can_warn = (self.spec.context_chars and not state.final_only and self.spec.max_repeat_successes
+                        and any(o.turn == state.steps and o.name in READ_TOOLS for o in state.outcomes))
+            if self.spec.context_chars:
+                shown: set[int] = set()
+                page_chars = self.spec.context_chars // 2
+                seen_keys, abbreviated_keys = set(), set()
+                for o in reversed(state.outcomes):
+                    if o.turn >= state.steps:
+                        continue
+                    if o.ok and o.name in WORKSPACE_MUTATORS:
+                        break
+                    if o.ok and o.name in READ_TOOLS:
+                        key = read_range(o.name, o.args)
+                        if o.seen_full:
+                            seen_keys.add(key)
+                        else:
+                            abbreviated_keys.add(key)
+                abbreviated_keys -= seen_keys
+                priority = {o.msg_index for o in state.outcomes
+                            if o.turn == state.steps and o.ok and o.name in READ_TOOLS
+                            and o.msg_index >= 0 and read_range(o.name, o.args) in abbreviated_keys}
+                stalled_reserve = (len(json.dumps({'role': 'user', 'content': STALLED_NOTICE}, ensure_ascii=False))) if (
+                    can_warn
+                    and sum(o.ok and o.name in READ_TOOLS for o in state.outcomes) >= self.spec.max_repeat_successes
+                ) else 0
+                extra_size = (len(json.dumps(sys_extra, ensure_ascii=False)) - 2) if sys_extra else 0
+                budget_chars = max(1, self.spec.context_chars - extra_size - stalled_reserve)
+                messages = compact_messages(
+                    state.messages, state.first_new, state.references, state.evidence,
+                    max_chars=budget_chars, result_chars=self.spec.tool_result_chars,
+                    shown=shown, priority=priority, page_chars=page_chars,
+                )
+                for o in state.outcomes:
+                    if not o.seen_full and o.msg_index >= 0:
+                        if o.msg_index in shown:
+                            o.seen_full = True
+                        elif o.ok and o.name == 'read_file' and o.output_len > page_chars and o.turn == state.steps:
+                            # Oversized single page cannot fit intact; its evidence ID was delivered.
+                            o.seen_full = True
+                        elif o.ok and o.turn == state.steps and o.name in READ_TOOLS:
+                            # Visibility is known only after the whole batch is compacted.
+                            # A pending read must not suppress another call in its own batch.
+                            o.retried_truncated = _retried_truncated(state.outcomes, o)
+            else:
+                messages = copy.deepcopy(state.messages)
+            if sys_extra:
+                messages[0]['content'] += sys_extra
+            if can_warn and repeated_reads(state.outcomes, self.spec.max_repeat_successes):
+                state.stall_notices += 1
+                messages.append({'role': 'user', 'content': STALLED_NOTICE})
             state.steps += 1
             self._trace(state, "model_request", messages=messages, raw_messages=state.messages,
                         tools=schemas, step=state.steps, closing=closing,
@@ -423,7 +678,7 @@ class Agent:
                 # An empty or cut-off reply is not an answer. Ask once for a short one, then stop.
                 self._trace(state, "model_response", message=_assistant_message(resp),
                             usage=resp.usage, finish_reason=finish)
-                if self.spec.final_response_retries and (state.final_only or state.steps >= limit
+                if self.spec.final_response_retries and (left <= 1
                         or state.messages[-1].get('content') == CUT_OFF_NOTICE):
                     return self._retry_final(state, start, budget, owner)
                 if state.messages[-1].get("content") == CUT_OFF_NOTICE:
@@ -438,33 +693,85 @@ class Agent:
             if not resp.tool_calls:
                 # A conversational question never reaches the human handler. Give
                 # the goal owner one chance to route it, within the normal budget.
-                if (owner and self.spec.allow_ask_human and left > 1
+                if (owner and self.spec.allow_ask_human and left > 2
                         and not state.redirected_question and not state.written
-                        and (resp.content or '').rstrip().endswith(('?', '？'))):
+                        and _needs_human_redirect(resp.content, state.outcomes)):
                     state.redirected_question = True
                     state.messages.append({'role': 'user', 'content': (
                         'Execution control: a prose question cannot pause this run. If input is needed, '
                         'use ask_human now. Otherwise finish the requested work. Never assume approval. '
                         'If already done, return the actual handoff and limitations.')})
                     continue
-                return self._finish(state, start, True, "final_answer", resp.content or "")
+                if not state.pm_consultation and _is_intent_only(resp.content):
+                    if left <= 1:
+                        reason = 'max_steps' if state.steps >= limit else 'goal_budget'
+                        return self._finish(state, start, False, reason, self._stopped(state, reason))
+                    if state.nudged_intent:
+                        return self._finish(state, start, False, 'empty_final',
+                                            'The reply repeated a plan without delivering a result.')
+                    state.nudged_intent = True
+                    instruction = ('Report the actual delivery or a concrete blocker.'
+                                   if left == 2 or not schemas else
+                                   'Execute the next action now, or report the actual delivery or a concrete blocker.')
+                    state.messages.append({'role': 'user', 'content':
+                        'Execution control: a plan alone does not deliver the task. ' + instruction})
+                    continue
+                forced = state.final_only and local_last and (
+                    state.stall_notices > 0 or any(o.name in READ_TOOLS and o.error_type == 'no_progress'
+                                                   for o in state.outcomes))
+                return self._finish(state, start, True, "final_answer", resp.content, forced_final=forced)
             state.queued = list(resp.tool_calls)
 
     def _record(self, state: RunState, call_id: str, name: str, args, result: ToolResult) -> None:
+        if result.ok and name == 'write_file' and isinstance(args, dict) and isinstance(args.get('path'), str):
+            norm = _norm_path(args['path'])
+            count = state.write_counts.get(norm, 0) + 1
+            state.write_counts[norm] = count
+            if self.spec.max_repeat_successes and count == 2:
+                result = replace(
+                    result,
+                    output=(result.output + f'\n[Notice: `{norm}` has now been written in full twice '
+                            'without an intervening check. Prefer `update_file` for targeted edits, '
+                            'verify with `run_python`/`run_tests`, or finish other deliverables.]'),
+                )
+        elif result.ok and name in WRITE_RESET_TOOLS:
+            state.write_counts.clear()
+
         state.messages.append(_tool_message(call_id, result))
-        eid = state.attempt_id + ':' + str(len(state.messages) - 1)
-        state.references[len(state.messages) - 1] = eid
-        state.evidence[eid] = {'name': name, 'ok': result.ok, 'text': state.messages[-1]['content']}
+        msg_idx = len(state.messages) - 1
+        if name == 'read_evidence':
+            if result.ok and isinstance(args, dict) and isinstance(args.get('id'), str):
+                state.references[msg_idx] = (args['id'], args.get('offset', 0))
+        else:
+            eid = state.attempt_id + ':' + str(msg_idx)
+            state.references[msg_idx] = eid
+            state.evidence[eid] = {
+                'name': name,
+                'ok': result.ok,
+                'text': state.messages[-1]['content'],
+                'detail': _evidence_detail(name, args),
+            }
         if result.ok and name in {'write_file', 'update_file'} and isinstance(args, dict):
             path = args.get('path')
-            if isinstance(path, str) and path not in state.written:
-                state.written.append(path)
+            if isinstance(path, str):
+                norm = _norm_path(path)
+                if norm not in state.written:
+                    state.written.append(norm)
         self._trace(state, "tool_result", name=name, args=args, ok=result.ok,
                     error_type=result.error_type, message=state.messages[-1])
-        state.outcomes.append(
-            ToolOutcome(name, args if isinstance(args, dict) else {}, result.ok, result.error_type,
-                        hashlib.sha256(result.output.encode()).hexdigest(), result.output[:1000])
+        outcome = ToolOutcome(
+            name,
+            args if isinstance(args, dict) else {},
+            result.ok,
+            result.error_type,
+            hashlib.sha256(result.output.encode()).hexdigest(),
+            result.output[:1000],
+            turn=state.steps,
+            msg_index=msg_idx,
+            seen_full=not (self.spec.context_chars and name in READ_TOOLS),
+            output_len=len(result.output),
         )
+        state.outcomes.append(outcome)
 
     def _retry_final(self, state, start, budget, owner):
         """One independent, tool-free reply; never promote reasoning to a final answer."""
@@ -501,7 +808,8 @@ class Agent:
         for call in resp.tool_calls or []:
             self._record(state, call.get('id', ''), call.get('name', ''), call.get('args'),
                          _error('closing', 'Supplementary response cannot execute any tools.'))
-        if resp.tool_calls or not (resp.content or '').strip() or getattr(resp, 'finish_reason', None) == 'length':
+        if (resp.tool_calls or not (resp.content or '').strip() or getattr(resp, 'finish_reason', None) == 'length'
+                or (not state.pm_consultation and _is_intent_only(resp.content))):
             return self._finish(state, start, False, 'empty_final', self._stopped(state, 'empty_final'))
         return replace(self._finish(state, start, True, 'final_answer', resp.content), supplementary_final=True)
 
@@ -522,11 +830,12 @@ class Agent:
         *,
         fingerprint: str | None = None,
         suspension: Suspension | None = None,
+        forced_final: bool = False,
     ) -> RunResult:
         state.active_ms += int((self._clock() - start) * 1000)
         self._trace(state, "agent_pause" if suspension else "agent_finish", ok=ok,
                     stop_reason=reason, output=output, active_ms=state.active_ms,
-                    usage=state.usage, new_messages=state.messages[state.first_new:])
+                    usage=state.usage, new_messages=state.messages[state.first_new:], forced_final=forced_final)
         return RunResult(
             ok=ok,
             stop_reason=reason,
@@ -537,6 +846,7 @@ class Agent:
             new_messages=state.messages[state.first_new:],
             error_fingerprint=fingerprint,
             suspension=suspension,
+            forced_final=forced_final,
             tool_checks=[{'tool': item.name, 'ok': item.ok, 'error_type': item.error_type,
                           'output': item.output_excerpt, 'attempt_id': state.attempt_id}
                          for item in state.outcomes if item.name in {'run_tests', 'run_python'}],
@@ -579,12 +889,17 @@ class Agent:
 
         # Some providers still emit tools omitted from the current schema.
         # Reject a stale page request, without blocking access to unseen pages.
-        if (name in {'read_file', 'read_evidence'} and self.spec.context_chars
+        if (name in READ_TOOLS and self.spec.context_chars
                 and repeated_reads(state.outcomes, self.spec.max_repeat_successes)):
+            target = read_range(name, args)
             for prior in reversed(state.outcomes):
-                if prior.name not in {'read_file', 'read_evidence', 'list_dir'}:
+                if _scan_neutral(prior):
+                    continue
+                # A script may have edited the workspace. Inspect the new result
+                # before comparing its fingerprint with the pre-script scan.
+                if prior.name not in READ_TOOLS or not prior.ok:
                     break
-                if prior.ok and prior.name == name and read_range(name, prior.args) == read_range(name, args):
+                if prior.repeat_eligible and prior.name == name and read_range(name, prior.args) == target:
                     return _error('no_progress', 'This page was already returned. Do not scan the file again. '
                                   'Delegate the change with a concrete brief now, or use a targeted edit '
                                   'and test it. For a review, summarize findings and missing evidence.')
@@ -629,6 +944,17 @@ class Agent:
         if name not in self._b_tools:
             available = ", ".join(sorted(self._all_tools))
             return _error("invalid_args", f"Unknown tool `{name}`. Available: {available}")
+
+        if name == 'write_file' and self.spec.max_repeat_successes and isinstance(args.get('path'), str):
+            norm = _norm_path(args['path'])
+            if state.write_counts.get(norm, 0) >= 2:
+                return _error(
+                    'no_progress',
+                    f'`{norm}` was already written in full {state.write_counts[norm]} times without '
+                    'an intervening check or feedback. Do not rewrite the whole file again: use '
+                    '`update_file` for targeted edits, verify with `run_python`/`run_tests`, '
+                    'finish other deliverables, or deliver.',
+                )
 
         previous = repeated_success(state.outcomes, self.spec.max_repeat_successes)
         if previous == (name, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)):
