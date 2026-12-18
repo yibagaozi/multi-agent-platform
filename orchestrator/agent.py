@@ -30,7 +30,7 @@ from .tracing import TraceCallback, emit
 from .context import compact_messages, merge_user_messages, message_size
 from .delivery import handoff as delivery_handoff, inventory as delivery_inventory, workspace_digest
 from .finish import FINISH, FINISH_SCHEMA, format_rejection, parse_finish_args, verify_finish
-from .progress import TaskProgress
+from .progress import TaskProgress, _norm_path as _workspace_path
 from .evidence import EvidenceData, EvidenceStore, recent_evidence
 
 log = logging.getLogger(__name__)
@@ -50,6 +50,9 @@ WEB_TOOLS = frozenset({'web_search', 'web_fetch'})
 WEB_CACHE_HEADERS = ('[source-status: available; cache-hit]', '[source-status: available; shared-cache-hit]',
                      '[unavailable; cache-hit]', '[unavailable; shared-cache-hit]')
 CLOSING_BLOCKED_TOOLS = frozenset({'delegate', 'ask_pm', 'web_search', 'web_fetch', 'delete_file', 'git_push'})
+READ_FOOTER = re.compile(
+    r'\n\[Lines (\d{1,12})-(\d{1,12}) of (\d{1,12})\. Call read_file with start_line=(\d{1,12}) to read on\.\]\Z'
+)
 
 # This text is all the model sees about when to ask, so it steers how often runs pause.
 ASK_HUMAN_DESCRIPTION = (
@@ -81,6 +84,9 @@ CONTEXT_GUIDANCE = (
     'reading the implementation yourself. Preserve unrelated work. For extensions, '
     'use update_file with short unique anchors or run_python to patch one section '
     'at a time. Do not rewrite a whole large file in one tool call. ' + WRITE_IN_PARTS + ' '
+    'For approximate length targets, trim at most once, then deliver. '
+    'Batch related checks in one run_python script when available. '
+    'Run checks that depend on pending teammate work after merging it, without polling. '
     'Route clarification questions through ask_human or ask_pm when available. '
     'A final reply ends the task. Only send it after delivery or to report a blocker.'
 )
@@ -207,6 +213,7 @@ class RunState:
     evidence: EvidenceData = field(default_factory=EvidenceData)
     references: dict = field(default_factory=dict)
     written: list[str] = field(default_factory=list)
+    partial_reads: dict[str, tuple[int, int]] = field(default_factory=dict)
     final_only: bool = False
     redirected_question: bool = False
     step_limit: int | None = None
@@ -265,6 +272,20 @@ def error_fingerprint(outcome: ToolOutcome) -> str | None:
 
 def _norm_path(path: object) -> str:
     return posixpath.normpath(str(path).replace("\\", "/"))
+
+
+def _record_page(state: RunState, path: str, start: int, output: str) -> None:
+    # The last page has no footer. Reinsert partial pages in most-recent order.
+    previous = state.partial_reads.pop(path, None)
+    footer = READ_FOOTER.search(output)
+    if not footer:
+        return
+    first, end, total, next_line = map(int, footer.groups())
+    start = start if type(start) is int else 1
+    if first == max(start, 1) and first <= end < total and next_line == end + 1:
+        if previous and previous[1] == total:
+            end = max(end, previous[0])
+        state.partial_reads[path] = (end, total)
 
 
 def _evidence_detail(name: str, args: object) -> str:
@@ -468,13 +489,17 @@ class Agent:
                     return self._finish(state, start, False, stopped, self._stopped(state, stopped))
             left = limit - state.steps
             local_last = left <= 1
+            time_closing = time_final = False
             if budget:
                 shared_left = budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls)
                 left = min(left, shared_left)
-            closing = bool(self.spec.finalize_steps and left <= self.spec.finalize_steps)
-            state.final_only = bool(self.spec.finalize_steps and left <= 1)
+                if self.spec.finalize_steps:
+                    time_closing, time_final = budget.closing_state(owner)
+            closing = time_closing or bool(self.spec.finalize_steps and left <= self.spec.finalize_steps)
+            state.final_only = time_final or bool(self.spec.finalize_steps and left <= 1)
             if state.final_only:
-                state.final_only_reason = 'max_steps' if local_last else 'goal_budget'
+                left = 1
+                state.final_only_reason = 'goal_deadline' if time_final else ('max_steps' if local_last else 'goal_budget')
             use_finish = self.spec.completion == 'finish' and not state.pm_consultation
             blocked = set()
             if state.pm_consultation:
@@ -515,6 +540,19 @@ class Agent:
                 extra_note = (f' (+{len(state.written) - len(shown_paths)} earlier)'
                               if len(state.written) > len(shown_paths) else '')
                 control += f'\nFiles already written in this attempt{extra_note}: {written_json}.'
+            if state.partial_reads:
+                recent = list(state.partial_reads.items())[-3:]
+                if state.final_only:
+                    # read_file is gone on the last call; name the unread tails as open issues instead.
+                    hints = [f'{json.dumps(path[:160], ensure_ascii=False)} read only to line {end} of {total}'
+                             for path, (end, total) in recent]
+                    control += ('\nPartial reads: ' + '; '.join(hints)
+                                + '. List them under open_issues if your delivery relies on them.')
+                else:
+                    hints = [f'{json.dumps(path[:160], ensure_ascii=False)} through line {end} of {total}, '
+                             f'continue with start_line={end + 1}' for path, (end, total) in recent]
+                    control += ('\nPartial reads (not yet seen to the end): ' + '; '.join(hints)
+                                + ' before relying on conclusions.')
             if self.spec.context_chars:
                 references, evidence = self._evidence_view(state)
                 if self._evidence_provider and not state.final_only:
@@ -546,20 +584,22 @@ class Agent:
 
             _add_usage(state.usage, resp.usage)
             finish = getattr(resp, "finish_reason", None)  # runtimes without it never report a cut
+            message = _assistant_message(resp)
+            visible = _visible_chars(resp, message)
+            reasoning = (resp.usage or {}).get('reasoning_tokens')
+            self._trace(state, "model_response", message=message, usage=resp.usage,
+                        finish_reason=finish, visible_chars=visible,
+                        **({'reasoning_tokens': reasoning} if type(reasoning) is int and reasoning >= 0 else {}))
             if not resp.tool_calls and (not (resp.content or '').strip() or finish == "length"):
                 # An empty or cut-off reply is not an answer.
-                self._trace(state, "model_response", message=_assistant_message(resp),
-                            usage=resp.usage, finish_reason=finish)
                 if use_finish and state.final_only:
-                    reason = 'max_steps' if state.steps >= limit else 'goal_budget'
-                    return self._finish_program_handoff(state, start, reason)
+                    return self._finish_program_handoff(state, start, state.final_only_reason)
                 if state.messages[-1].get("content") == CUT_OFF_NOTICE:
                     return self._finish(state, start, False, "llm_error",
                                         state.last_text or "The model's replies were empty or cut off.")
                 state.messages.append({"role": "user", "content": CUT_OFF_NOTICE})
                 continue
-            state.messages.append(_assistant_message(resp))
-            self._trace(state, "model_response", message=state.messages[-1], usage=resp.usage, finish_reason=finish)
+            state.messages.append(message)
             if resp.content:
                 state.last_text = resp.content
             if not resp.tool_calls:
@@ -604,7 +644,7 @@ class Agent:
                 continue
             state.text_nudged = False
             batch_size = len(resp.tool_calls)
-            state.queued = [dict(call, cut_off=finish == 'length', batch_size=batch_size)
+            state.queued = [dict(call, cut_off=finish == 'length', batch_size=batch_size, visible_chars=visible)
                             for call in resp.tool_calls]
 
     def _record(self, state: RunState, call_id: str, name: str, args, result: ToolResult) -> None:
@@ -621,12 +661,19 @@ class Agent:
             eid = self._evidence(state).add(item)
             if eid:
                 state.references[msg_idx] = eid
-        if result.ok and name in {'write_file', 'update_file'} and isinstance(args, dict):
-            path = args.get('path')
-            if isinstance(path, str):
-                norm = _norm_path(path)
-                if norm not in state.written:
-                    state.written.append(norm)
+        if result.ok and isinstance(args, dict):
+            if name in {'git_merge', 'git_sync'}:
+                state.partial_reads.clear()
+            elif isinstance(args.get('path'), str):
+                path = _norm_path(args['path'])
+                # Same file whether named /workspace/a, ./a or a.
+                key = _workspace_path(args['path']) or path
+                if name == 'read_file':
+                    _record_page(state, key, args.get('start_line', 1), result.output)
+                elif name in {'write_file', 'update_file', 'delete_file'}:
+                    state.partial_reads.pop(key, None)
+                    if name != 'delete_file' and path not in state.written:
+                        state.written.append(path)
         self._trace(state, "tool_result", name=name, args=args, ok=result.ok,
                     error_type=result.error_type, message=state.messages[-1],
                     evidence_id=state.references.get(msg_idx) if name != 'read_evidence' else None)
@@ -837,6 +884,8 @@ class Agent:
                 size_note = f' ({len(args)} characters)' if isinstance(args, str) else ''
                 advice = (WRITE_IN_PARTS if name in {'write_file', 'update_file', 'run_python'}
                           else 'Retry with a smaller complete JSON object.')
+                if call.get('cut_off') and call.get('visible_chars', 500) < 500 and name in {'write_file', 'update_file'}:
+                    advice = 'Skip long deliberation and write the first part of the file immediately. ' + advice
                 return _error('invalid_args', f'{cause} for {name}{size_note}. Nothing ran. ' + advice)
             if isinstance(args, str):
                 return _error("invalid_args",
@@ -869,7 +918,9 @@ class Agent:
         left = limit - state.steps + 1
         if budget:
             left = min(left, budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls))
-        if (self.spec.finalize_steps and left <= self.spec.finalize_steps or budget and budget.phase == 'recovery') and name in CLOSING_BLOCKED_TOOLS:
+        closing = self.spec.finalize_steps and (
+            left <= self.spec.finalize_steps or budget and budget.closing_state(owner)[0])
+        if (closing or budget and budget.phase == 'recovery') and name in CLOSING_BLOCKED_TOOLS:
             return _error('closing', 'Closing phase: integrate saved work and deliver; this call was not executed.')
         if self.spec.defer_cleanup and name == 'delete_file' and args.get('path') in state.written:
             parts = str(args['path']).replace('\\', '/').split('/')
@@ -1036,6 +1087,18 @@ def _assistant_message(resp: LLMResponse) -> dict:
     return msg
 
 
+def _visible_chars(resp: LLMResponse, message: dict) -> int:
+    # Runtime exposes the original JSON. Scripted clients may only supply parsed args.
+    raw = (getattr(resp, 'message', None) or {}).get('tool_calls')
+    size = len(resp.content or '')
+    if raw:
+        return size + sum(len(c['function']['arguments']) for c in raw)
+    for call, saved in zip(resp.tool_calls or [], message.get('tool_calls', [])):
+        args = call.get('args')
+        size += len(args if isinstance(args, str) else saved['function']['arguments'])
+    return size
+
+
 def _tool_message(call_id: str, result: ToolResult) -> dict:
     text = result.output if result.ok else f"[{result.error_type}] {result.output}"
     return {"role": "tool", "tool_call_id": call_id, "content": text}
@@ -1046,10 +1109,10 @@ def _error(kind: str, message: str) -> ToolResult:
 
 
 def _add_usage(total: dict, usage: dict | None) -> None:
-    if usage:
-        cached = usage.get('cached_tokens')
-        if type(cached) is int and cached >= 0:
-            total.setdefault('cached_tokens', 0)
+    for key in ('cached_tokens', 'reasoning_tokens'):
+        value = (usage or {}).get(key)
+        if type(value) is int and value >= 0:
+            total.setdefault(key, 0)
     for key in total:
         val = (usage or {}).get(key)
         total[key] += val if type(val) is int and val >= 0 else 0

@@ -386,14 +386,14 @@ team = Team(runtime, members=members, lead="lead",
 | `AgentSpec` | `max_repeat_errors` | `3` | Consecutive identical failing tool calls (same tool, args, error type; `finish` excluded) before stopping as `stuck`. |
 | `AgentSpec` | `allow_ask_human` | `True` | Whether `ask_human` is exposed to this agent. |
 | `AgentSpec` | `approval_tools` | `{"git_push", "delete_file"}` | Tools that pause for human approval before calling Module B. |
-| `AgentSpec` | `finalize_steps` | `0` | Final-call closing window: hides/blocks research, delegation, and risky tools; final turn exposes only `finish` (in `finish` mode) or no tools (in `text` mode). |
+| `AgentSpec` | `finalize_steps` | `0` | Positive values enable closing by calls or time, whichever comes first. Closing blocks research, delegation and risky tools. The final turn exposes only `finish` or no tools in text mode. Profiles set `4`. |
 | `AgentSpec` | `context_chars` | `0` | Serialized request character cap for lazy progressive compaction (`0` disables compaction and `read_evidence`). Profiles set `80000` (`standard`) or `24000` (`classroom`). |
 | `AgentSpec` | `defer_cleanup` | `False` | Defers deletion of `.scratch/` and `.validation/` files created in the attempt until after delivery. |
 | `AgentSpec` | `completion` | `"text"` | `"text"` ends on plain assistant text; `"finish"` requires verified `finish(summary, artifacts, checks, open_issues)`. Profiles set `"finish"`. |
 | `AgentSpec` | `model_retries` | `3` | In-place retries of one model call that failed transiently (Module B marks timeouts, dropped connections, 429 and 5xx with `exc.transient = True`). Retries resend the same request, so they use no extra step or goal call. |
 | `AgentSpec` | `model_retry_wait_s` | `15` | First wait before such a retry; each later wait doubles. No wait starts if it would pass the task deadline or the goal's remaining active time. |
 | `GoalPolicy` | `max_model_calls` | `120` | Logical model calls across the root goal's execution phase (profiles default `160`). |
-| `GoalPolicy` | `active_seconds` | `600` | Cooperative active wall time across the root goal (human wait excluded). |
+| `GoalPolicy` | `active_seconds` | `600` | Cooperative goal time excluding human waits. New delegations stop with min(90 s, 20%) left. With `finalize_steps` enabled, closing starts at min(60 s, 20%) and the final turn at min(20 s for owner or 30 s for delegates, 10%). |
 | `GoalPolicy` | `reserve_calls` | `8` | Calls reserved exclusively for the goal owner to integrate and deliver. |
 | `GoalPolicy` | `max_subtasks` | `6` | Total delegated subtasks per root goal. |
 | `GoalPolicy` | `max_dispatches_per_agent` | `2` | Delegations per target agent per root goal (+1 once if a subtask is interrupted). |
@@ -401,7 +401,7 @@ team = Team(runtime, members=members, lead="lead",
 | `GoalPolicy` | `web_calls_per_agent` | `8` | Uncached web search/fetch calls per agent per root goal (hidden from schemas once exhausted). |
 | `GoalPolicy` | `recovery_rounds` | `0` | Maximum gap-driven bounded recovery rounds after `OUT_OF_BUDGET` or `stuck` (profiles default `2`; stops early when a recovery round produces no new facts). |
 | `GoalPolicy` | `recovery_calls` | `16` | Model call cap per recovery round (profiles default `20`). |
-| `GoalPolicy` | `recovery_seconds` | `120` | Active time cap per recovery round (seconds). |
+| `GoalPolicy` | `recovery_seconds` | `120` | Active seconds per owner-only recovery round. With `finalize_steps` enabled, closing starts at min(60 s, 35%) and the final turn at min(20 s, 15%) of this round left. |
 
 Removed legacy evaluation keys (`context_mode`, `max_repeat_successes`, `tool_result_chars`,
 `final_response_retries`, `final_response_calls`, and other unknown keys in `spec_overrides` or `goal_policy`)
@@ -417,7 +417,12 @@ are accepted, ignored, and logged once during suite validation for backward comp
   with short sequential IDs (`e1`, `e2`, ...) shareable within a goal; each page returns up to
   12000 characters while raw traces remain complete.
 - `model_request` traces include actual `messages`, `raw_messages`, `closing`, `budget`.
-  `task_finish` includes `budget`; `llm` and task usage include `cached_tokens` when reported.
+  `task_finish` includes `budget`; `llm` and task usage include `cached_tokens` and `reasoning_tokens`
+  when reported (reasoning counts toward `LLM_MAX_TOKENS` but is not part of the reply).
+- A failed `chat()` raises a `requests.RequestException` carrying `exc.transient`: `True` for timeouts,
+  dropped connections, 429 and 5xx, `False` for other HTTP errors. Module B does not retry a stalled
+  request itself (one more try only when a streamed reply breaks off); Module A decides whether there
+  is time to wait and ask again.
 - `web_fetch` supports `start_char`; web observations share a bounded per-scene cache and
   cache hits refund web budget. `LLM_EXTRA_BODY` cannot override protected request settings.
 - Evaluation JSON supports `network`, `inputs`, `goal_policy`, and task `required_outputs`.

@@ -19,6 +19,7 @@ def new_goal_record(agent_id: str, text: str, start: float) -> dict:
         'text': text,
         'start': start,
         'segments': [],
+        'interrupted_subtasks': [],
         'checks': [],
         'result': None,
         'participants': {agent_id},
@@ -130,6 +131,10 @@ def recovery_prompt(
             fp = previous.error_fingerprint or 'unknown'
             gaps.append(f'Repeated failing call ({fp}): change approach instead of repeating the same failing call')
 
+    interrupted = goal_data.get('interrupted_subtasks', [])
+    if interrupted:
+        notes += 'Interrupted subtasks (verify before relying on their work):\n'
+        notes += '\n'.join(f'- {entry}' for entry in interrupted[-6:]) + '\n'
     if gaps:
         notes += 'Concrete gaps to resolve:\n' + '\n'.join(f'- {g}' for g in gaps) + '\n'
     if previous is not None and previous.output:

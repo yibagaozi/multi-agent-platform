@@ -5,6 +5,11 @@ import threading
 import time
 import math
 
+DELEGATION_CUTOFF_S = 90
+CLOSING_S = 60
+OWNER_FINAL_S = 20
+DELEGATE_FINAL_S = 30
+
 
 @dataclass(frozen=True)
 class GoalPolicy:
@@ -76,6 +81,17 @@ class GoalBudget:
                 return max(0.0, self.policy.recovery_seconds - (self._elapsed() - self.recovery_started))
             return max(0.0, self.policy.active_seconds - self._elapsed())
 
+    def closing_state(self, owner_run):
+        """Closing and final-only windows for the current phase, including short goals."""
+        with self.lock:
+            left = self.seconds_left()
+            if self.phase == 'recovery':
+                duration = self.policy.recovery_seconds
+                return left <= min(CLOSING_S, .35 * duration), left <= min(OWNER_FINAL_S, .15 * duration)
+            duration = self.policy.active_seconds
+            final = OWNER_FINAL_S if owner_run else DELEGATE_FINAL_S
+            return left <= min(CLOSING_S, .2 * duration), left <= min(final, .1 * duration)
+
     def remaining(self):
         with self.lock:
             return max(0, self.policy.recovery_calls - self.recovery_used) if self.phase == 'recovery' else max(0, self.policy.max_model_calls - self.base_calls)
@@ -124,11 +140,15 @@ class GoalBudget:
             allowed += 1
         return self.targets.get(agent, 0) < allowed
 
+    def _dispatch_open(self):
+        return (self.phase != 'recovery'
+                and self.seconds_left() > min(DELEGATION_CUTOFF_S, .2 * self.policy.active_seconds)
+                and self.remaining() > self.policy.reserve_calls)
+
     def can_delegate(self, targets):
         """Whether a fresh single assignment could pass the budget gate."""
         with self.lock:
-            return (self.phase != 'recovery' and self.seconds_left() > 0
-                    and self.remaining() > self.policy.reserve_calls
+            return (self._dispatch_open()
                     and self.subtasks < self.policy.max_subtasks
                     and any(self._target_available(agent) for agent in targets))
 
@@ -142,7 +162,7 @@ class GoalBudget:
         with self.lock:
             if self.phase == 'recovery':
                 return 'Recovery is for the owner to integrate existing work; no new delegation is allowed.'
-            if self.seconds_left() <= 0 or self.remaining() <= self.policy.reserve_calls:
+            if not self._dispatch_open():
                 return 'Goal is closing: integrate saved work and deliver; do not delegate again.'
             if self.subtasks + len(jobs) > self.policy.max_subtasks:
                 return 'Goal subtask limit reached. Use existing results; no fresh subtask budget is available.'

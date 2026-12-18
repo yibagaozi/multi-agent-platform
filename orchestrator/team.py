@@ -673,6 +673,20 @@ class Team:
                 parts.append(f"{target} finished sub-task {sub_id}:\n{res.output}")
             else:
                 parts.append(f"{target} could not finish sub-task {sub_id} ({res.stop_reason}): {res.output}")
+                if budget:
+                    facts = res.progress or TaskProgress()
+                    changed = 'unknown' if facts.changed_paths is None else ', '.join(facts.changed_paths) or 'none'
+                    issues = (res.verification or {}).get('open_issues') or []
+                    note = (f'{target} ({sub_id}): {res.stop_reason}, changed: {_clip(changed, 160)}, '
+                            f'branch saved: {bool(facts.branch_saved)}')
+                    if issues:
+                        note += ', open issues: ' + _clip('; '.join(issues), 160)
+                    if facts.unresolved_failed_edit_paths:
+                        note += ', failed edits: ' + _clip(', '.join(facts.unresolved_failed_edit_paths), 100)
+                    with self._lock:
+                        record = self._goal_records.get(ctx.task_id.split('.')[0])
+                        if record is not None:
+                            record['interrupted_subtasks'].append(note)
         if waiting and waiting.answered:  # said in a side run, so this run has not seen it yet
             notes = "\n".join(f"- {asker} asked: {question}\n  You answered: {answer}"
                               for asker, question, answer in waiting.answered)
