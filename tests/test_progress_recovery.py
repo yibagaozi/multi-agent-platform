@@ -559,16 +559,16 @@ def test_profile_defaults_and_legacy_config_keys_ignored_and_logged_once(caplog)
         assert settings['context_chars'] == size and settings['completion'] == 'finish'
         assert 'context_mode' not in settings and 'tool_result_chars' not in settings
 
-    legacy_suite = {'version': 1, 'scenarios': [{
-        'id': 's', 'lead': 'a', 'members': [{'id': 'a', 'prompt': 'p'}],
-        'spec_overrides': {
-            'context_mode': 'excerpt', 'max_repeat_successes': 2,
-            'tool_result_chars': 1600, 'final_response_retries': 1, 'legacy_future_knob': True,
-            'context_chars': 4000,
-        },
-        'goal_policy': {'max_model_calls': 20, 'final_response_calls': 1, 'unknown_policy_knob': 5},
-        'tasks': [{'id': 't', 'prompt': 'task'}],
-    }]}
+    def scene(spec, policy):
+        return {'version': 1, 'scenarios': [{
+            'id': 's', 'lead': 'a', 'members': [{'id': 'a', 'prompt': 'p'}],
+            'spec_overrides': spec, 'goal_policy': policy,
+            'tasks': [{'id': 't', 'prompt': 'task'}],
+        }]}
+
+    legacy_suite = scene({'context_mode': 'excerpt', 'max_repeat_successes': 2, 'tool_result_chars': 1600,
+                          'final_response_retries': 1, 'context_chars': 4000},
+                         {'max_model_calls': 20, 'final_response_calls': 1})
     with caplog.at_level(logging.WARNING, logger='evaluation.config'):
         v1 = validate_suite(legacy_suite)
         v2 = validate_suite(legacy_suite)
@@ -577,8 +577,14 @@ def test_profile_defaults_and_legacy_config_keys_ignored_and_logged_once(caplog)
         p = validated['scenarios'][0]['goal_policy']
         assert s == {'context_chars': 4000}
         assert p == {'max_model_calls': 20}
-    warnings = [r.message for r in caplog.records if 'Ignoring unknown or legacy' in r.message]
-    assert len(warnings) == 7  # logged once per key across both validate_suite calls
+    warnings = [r.message for r in caplog.records if 'Ignoring legacy' in r.message]
+    assert len(warnings) == 5  # logged once per key across both validate_suite calls
+
+    # A typo is not a legacy key: it must fail instead of silently using a default.
+    with pytest.raises(ValueError, match='max_step'):
+        validate_suite(scene({'max_step': 99}, {}))
+    with pytest.raises(ValueError, match='unknown_policy_knob'):
+        validate_suite(scene({}, {'unknown_policy_knob': 5}))
 
 
 def test_lazy_parallel_write_arguments_fit_window_and_preserve_pairing():
@@ -608,3 +614,21 @@ def test_classroom_closing_notices_merge_without_changing_history():
     assert 'CLOSING:' in rt.chat_calls[1]['messages'][-1]['content']
     assert 'FINAL CALL ONLY:' in rt.chat_calls[-1]['messages'][-1]['content']
     assert 'Execution control:' not in str(result.new_messages)
+
+
+def test_recovery_progress_needs_new_facts_not_reading_scripts():
+    from orchestrator.agent import RunResult
+    from orchestrator.goals import segment_made_progress
+    from orchestrator.progress import TaskProgress
+
+    def seg(checks, progress=None):
+        return RunResult(False, 'max_steps', '', 3, 1, {}, tool_checks=checks, progress=progress)
+
+    same = {'a.py': 'h1'}
+    # A round that only prints files through run_python learned nothing new.
+    assert not segment_made_progress(seg([{'tool': 'run_python', 'ok': True}]), same, dict(same))
+    assert segment_made_progress(seg([{'tool': 'run_tests', 'ok': True}]), same, dict(same))
+    assert segment_made_progress(seg([]), same, {'a.py': 'h2'})
+    # Unknown digests fall back to recorded writes and deletions.
+    assert segment_made_progress(seg([], TaskProgress(deleted_paths=['old.py'])), None, None)
+    assert not segment_made_progress(seg([], TaskProgress()), None, None)

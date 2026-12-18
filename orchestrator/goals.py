@@ -39,16 +39,17 @@ def segment_made_progress(
 ) -> bool:
     """Whether a recovery segment produced any new observable facts.
 
-    New facts mean changed/deleted workspace paths, at least one passing check, or
-    a branch merge. If none happened, another recovery round would end the same way.
+    New facts mean changed/deleted workspace paths, a passing run_tests, or a branch
+    merge. Scripts that only print files (run_python) are not new facts. If none
+    happened, another recovery round would end the same way.
     """
     progress = result.progress
     if seg_before is not None and seg_after is not None:
         if seg_before != seg_after:
             return True
-    elif progress is not None and progress.successful_writes:
+    elif progress is not None and (progress.successful_writes or progress.deleted_paths):
         return True
-    if any(c.get('ok') for c in result.tool_checks):
+    if any(c.get('ok') and c.get('tool') == 'run_tests' for c in result.tool_checks):
         return True
     if progress is not None and progress.merged_branches:
         return True
@@ -85,6 +86,8 @@ def recovery_prompt(
     goal_data: dict,
     task_id: str,
     instruction: str | None = None,
+    *,
+    completion: str = 'finish',
 ) -> str:
     """Build a gap-driven recovery brief from the last segment's verification report and TaskProgress."""
     observed = inventory(runtime, goal_data['participants'], goal_data['agent_id'])
@@ -140,8 +143,10 @@ def recovery_prompt(
         + (f"Additional human instruction: {instruction}\n" if instruction else '')
         + 'This is bounded recovery, not fresh research. Preserve completed files, resolve the gaps above '
           '(merge saved teammate branches, fix failed edits or failing tests), run one focused check, '
-          'then call finish(summary, artifacts, checks, open_issues) (or return a concise final handoff '
-          'with exact limitations and saved paths if unable to finish). Do not delegate, browse, delete, '
+          + ('then call finish(summary, artifacts, checks, open_issues) (or return a concise final handoff '
+             'with exact limitations and saved paths if unable to finish). ' if completion == 'finish' else
+             'then reply with a concise final handoff: saved paths, checks run and exact limitations. ')
+          + 'Do not delegate, browse, delete, '
           'or push remotely. Do not invent verification or requirements.'
     )
 

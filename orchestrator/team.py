@@ -66,7 +66,6 @@ from .goals import (
 )
 from .handoff import (
     MERGE,
-    OUT_OF_BUDGET,
     SUBMIT,
     SYNC,
     clip as _clip,
@@ -363,7 +362,8 @@ class Team:
                 if not budget or goal_data['result'].ok or not budget.begin_recovery():
                     raise ValueError('原任务没有剩余补做额度；不会创建新目标或重置预算。请查看现有交付摘要。')
             attempts = 1 + (self.subtask_retries if kind == "subtask" else 0)
-            prompt = (recovery_prompt(self._rt, goal_data, task_id, continuation) if continuation is not None else
+            prompt = (recovery_prompt(self._rt, goal_data, task_id, continuation,
+                                      completion=member.agent.spec.completion) if continuation is not None else
                       text + sync_workspace(self._rt, agent_id, task_id, base))
             # Compare this actor's visible files after sync, across all retries
             # and recoveries. Never count the delegator's incoming changes.
@@ -403,7 +403,8 @@ class Team:
                          budget=budget.snapshot())
                     in_recovery = True
                     seg_before = workspace_digest(self._rt, agent_id)
-                    res = self._attempt(member, task_id, recovery_prompt(self._rt, goal_data, task_id),
+                    res = self._attempt(member, task_id, recovery_prompt(self._rt, goal_data, task_id,
+                                                        completion=member.agent.spec.completion),
                                         max_steps=budget.policy.recovery_calls)
                     seg_after = workspace_digest(self._rt, agent_id)
                     record_segment(goal_data, task_id, res, self._on_trace)

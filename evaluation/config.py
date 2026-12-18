@@ -13,16 +13,26 @@ log = logging.getLogger(__name__)
 _SPEC_FIELDS = frozenset(AgentSpec.__dataclass_fields__) - {'agent_id', 'system_prompt'}
 _POLICY_FIELDS = frozenset(GoalPolicy.__dataclass_fields__)
 _WARNED_LEGACY_KEYS: set[tuple[str, str]] = set()
+# Settings older suites may still carry. They are ignored; any other unknown key is a typo
+# and fails loudly, as it did when the keys went straight into AgentSpec/GoalPolicy.
+_LEGACY_KEYS = {
+    'spec_overrides': frozenset({'context_mode', 'max_repeat_successes', 'tool_result_chars',
+                                 'final_response_retries'}),
+    'goal_policy': frozenset({'final_response_calls'}),
+}
 
 
 def _strip_unknown_keys(section: str, cfg: dict, allowed: frozenset[str]) -> None:
     for key in list(cfg):
-        if key not in allowed:
-            cfg.pop(key)
-            tag = (section, key)
-            if tag not in _WARNED_LEGACY_KEYS:
-                _WARNED_LEGACY_KEYS.add(tag)
-                log.warning("Ignoring unknown or legacy %s key: %s", section, key)
+        if key in allowed:
+            continue
+        if key not in _LEGACY_KEYS[section]:
+            raise ValueError(f"Unknown {section} key: {key}")
+        cfg.pop(key)
+        tag = (section, key)
+        if tag not in _WARNED_LEGACY_KEYS:
+            _WARNED_LEGACY_KEYS.add(tag)
+            log.warning("Ignoring legacy %s key: %s", section, key)
 
 
 def validate_suite(data: dict) -> dict:
