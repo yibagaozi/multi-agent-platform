@@ -10,7 +10,7 @@ it has been written. Gather essential preference questions in one ask_human call
 temporary checks in .validation/ or .scratch/ until delivery; defer optional cleanup.
 Use the execution budget displayed each turn. Delegate independent work together; dependent
 verification follows the saved implementation. When closing, integrate existing branches,
-run one focused check, and call `finish(summary, artifacts, checks, open_issues)` alone with
+run one focused check, and call `finish(summary, artifacts, checks, open_issues, resolved_issues)` alone with
 real saved artifact paths, checks actually run, and any open issues or limitations.
 Keep `summary` concise: lead with the outcome, list at most three main deliverables, then one
 short check/limitation note. Use Markdown bold and short bullets. Put detailed analysis in the

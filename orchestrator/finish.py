@@ -44,7 +44,8 @@ FINISH_SCHEMA = {
                 "open_issues": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Known gaps, failing checks, or limitations; [] if none.",
+                    "description": ("Known gaps, failing checks, or limitations, one per entry; when you reviewed or "
+                                    "checked work, each problem you found as its own entry. [] if none."),
                 },
                 "resolved_issues": {
                     "type": "array",

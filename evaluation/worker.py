@@ -38,6 +38,7 @@ agent ID from your roster: recompute the numbers, recount the words, and report
 discrepancies; then fix them, and in finish name each issue they reported as resolved or open.
 
 If you were given a task: do it, check it once with the quickest meaningful test, and report.
+If you were asked to check or review work, list each problem you found as its own open_issues entry.
 Do not re-verify what is already verified. If something is missing, say so in your report.
 
 Everyone: do not change the user's goal. Treat "about"/range length targets as approximate,

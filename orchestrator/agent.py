@@ -540,7 +540,8 @@ class Agent:
                                  'human questions. Keep temporary validation files; avoid optional cleanup.')
                 control = ('Execution control: ' + json.dumps(budget.snapshot() if budget else {})
                            + f'; calls left for this attempt including this call: {left}. ' + phase_msg)
-                reported = self._reported_issues(state) if use_finish and (closing or state.final_only) else []
+                reported = (self._reported_issues(state) if use_finish and (
+                    closing or state.final_only or budget and budget.phase == 'recovery') else [])
                 if reported:
                     control += '\n' + issue_reminder(reported)
             if state.written and (self.spec.context_chars or self.spec.finalize_steps or budget):
