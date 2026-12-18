@@ -86,6 +86,24 @@ def test_review_failure_missing_evidence_and_claim_only_are_not_success():
     assert aggregate([{"status": "passed"}, {"status": "error"}]) == "error"
 
 
+def test_review_drops_invented_evidence_ids_instead_of_erroring():
+    criteria = [{"id": "c1", "description": "html deck"}, {"id": "c2", "description": "sources"}]
+    evidence = [{"id": "trace-5", "kind": "observation", "text": "wrote deck.html (see e20)"},
+                {"id": "artifact:lead/deck.html", "kind": "artifact", "text": "<html>...</html>"}]
+
+    def model(*args, **kwargs):
+        return SimpleNamespace(content=json.dumps({"criteria": [
+            {"id": "c1", "status": "passed", "evidence_ids": ["artifact:lead/deck.html", "e20"],
+             "reason": "Deck exists"},
+            {"id": "c2", "status": "failed", "evidence_ids": ["e3", "e7"], "reason": "No sources"}]}))
+
+    c1, c2 = review(criteria, task="deck", evidence=evidence, chat=model, task_id="t")
+    assert c1["status"] == "passed" and c1["evidence_ids"] == ["artifact:lead/deck.html"]
+    assert c1["ignored_evidence_ids"] == ["e20"]
+    # Only invented citations left: the verdict is not supported, so it is unjudged, not an error.
+    assert c2["status"] == "unjudged" and c2["ignored_evidence_ids"] == ["e3", "e7"]
+
+
 def test_import_preserves_all_original_role_and_task_text(tmp_path):
     archive = tmp_path / "test.zip"
     with zipfile.ZipFile(archive, "w") as stream:

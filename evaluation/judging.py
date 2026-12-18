@@ -82,7 +82,10 @@ def review(criteria: list[dict], *, task: str, evidence: list[dict], chat,
                 "unseen claims. For unsupported or unverifiable claims return unjudged. Return JSON only: "
                 '{"criteria":[{"id":"criterion-id","status":"passed|failed|unjudged",'
                 '"evidence_ids":["existing-evidence-id"],"reason":"specific explanation"}]}. '
-                "Return every requested criterion exactly once. Passed/failed need evidence references."
+                "Return every requested criterion exactly once. Passed/failed need evidence references. "
+                "evidence_ids must be `id` values of the supplied evidence items (for example trace-12 or "
+                "artifact:dev/app.py). Identifiers that only appear inside evidence text, such as the agents' "
+                "own e12 references, are not evidence ids."
             )},
             {"role": "user", "content": json.dumps({"task": task, "criteria": criteria,
                                                        "evidence": evidence}, ensure_ascii=False)},
@@ -97,10 +100,20 @@ def review(criteria: list[dict], *, task: str, evidence: list[dict], chat,
             if item["status"] not in {"passed", "failed", "unjudged"} or not item.get("reason"):
                 raise ValueError("Invalid review verdict")
             references = item.get("evidence_ids", [])
-            if not isinstance(references, list) or any(ref not in available for ref in references):
+            if not isinstance(references, list):
                 raise ValueError("Unknown review evidence")
+            unknown = [ref for ref in references if ref not in available]
+            if unknown:
+                # A citation the judge invented (e.g. an agent's internal e12 reference seen inside
+                # evidence text) proves nothing; keep only the real references.
+                references = [ref for ref in references if ref in available]
+                item["evidence_ids"] = references
+                item["ignored_evidence_ids"] = unknown
             if item["status"] != "unjudged" and not references:
-                raise ValueError("A verdict requires evidence")
+                if not unknown:
+                    raise ValueError("A verdict requires evidence")
+                item.update(status="unjudged",
+                            reason="Cited only unknown evidence ids; " + item["reason"])
             # Agent self-assessment cannot alone support a passing judgment.
             if item["status"] == "passed" and not any(
                     available[ref].get("kind") in {"artifact", "rule", "observation"}
