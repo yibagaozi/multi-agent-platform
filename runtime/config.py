@@ -21,7 +21,7 @@ LLM_API_KEY = _env("LLM_API_KEY", "HKGAI_KEY")
 _BASE_URL = _env("LLM_BASE_URL", "HKGAI_URL", default="https://api1.hkgai.net/v1").rstrip("/")
 # The chat endpoint lives under /v1, which the course's HKGAI_URL leaves out.
 LLM_BASE_URL = _BASE_URL if _BASE_URL.endswith("/v1") else _BASE_URL + "/v1"
-LLM_MODEL = _env("LLM_MODEL", "HKGAI_MODEL_NAME", default="t2_hkgai-v3_fp8_1m_e7")
+LLM_MODEL = _env("LLM_MODEL", "HKGAI_MODEL_NAME", default="t2_deepseek-v4-1-flash-1017_fp8_1m")
 # Longest wait for the reply to start, and for each next chunk of it. A busy endpoint can
 # take over a minute before its first token, and a request cut off then starts over. chat()
 # tries a reply at most twice, so one call waits at most about twice this long.

@@ -328,7 +328,7 @@ def test_long_output_keeps_both_ends():
     ({"HKGAI_URL": "https://api1.hkgai.net/", "HKGAI_KEY": "k1", "HKGAI_MODEL_NAME": "m1"},
      "https://api1.hkgai.net/v1", "k1", "m1"),
     ({"LLM_BASE_URL": "https://api.deepseek.com", "LLM_API_KEY": "k2", "HKGAI_KEY": "k1"},
-     "https://api.deepseek.com/v1", "k2", "t2_hkgai-v3_fp8_1m_e7"),
+     "https://api.deepseek.com/v1", "k2", "t2_deepseek-v4-1-flash-1017_fp8_1m"),
 ])
 def test_config_reads_both_variable_names(env, url, key, model):
     names = ["LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "HKGAI_URL", "HKGAI_KEY", "HKGAI_MODEL_NAME"]
