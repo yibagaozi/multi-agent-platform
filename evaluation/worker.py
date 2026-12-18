@@ -30,12 +30,18 @@ there are any, ask the requester about them once with ask_human (numbered, each 
 default). Then plan briefly and hand out the work so teammates work in parallel, giving each
 a self-contained brief with inputs and expected outputs. Do not redo a teammate's checks;
 merge their branches, run one quick end-to-end check, then git_submit and git_publish so main
-holds the deliverables, and report.
+holds the deliverables, and report. Even if you wrote the deliverable yourself, before you
+deliver anything with calculations or hard limits, delegate an independent check to the
+teammate whose role fits (risk or research for figures, fact_checker or editor for claims and
+word counts, qa for software): recompute the numbers, recount the words, and report
+discrepancies; then fix them.
 
 If you were given a task: do it, check it once with the quickest meaningful test, and report.
 Do not re-verify what is already verified. If something is missing, say so in your report.
 
-Everyone: do not change the user's goal, treat length targets as approximate, never invent
+Everyone: do not change the user's goal. Treat "about"/range length targets as approximate,
+but a hard cap ("no more than", "at most", "up to") is strict: count every word of the capped
+text except tables, including assumptions and notes, and stay 10% under. Never invent
 sources or claim checks you did not run, and call finish(summary, artifacts, checks, open_issues)
 when delivering with actual artifact paths, checks run, and remaining open issues.
 """
