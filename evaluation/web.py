@@ -160,12 +160,12 @@ class Application:
         log_path = self.root / 'team-draft-events.jsonl'
         try:
             env = {**os.environ, **self.environment, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1',
-                   'LLM_MAX_TOKENS': '4096', 'EVENT_LOG': str(log_path)}
+                   'LLM_MAX_TOKENS': '8192', 'EVENT_LOG': str(log_path)}
             env['PYTHONPATH'] = str(PROJECT) + os.pathsep + env.get('PYTHONPATH', '')
             try:
                 response = subprocess.run([sys.executable, '-u', '-m', 'evaluation.team_draft'],
                     input=json.dumps({'prompt': prompt}, ensure_ascii=False), cwd=PROJECT, env=env,
-                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120)
+                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=200)
             except subprocess.TimeoutExpired:
                 raise DraftError('timeout') from None
             except OSError:
@@ -202,7 +202,7 @@ class Application:
 
     def create(self, data):
         fields(data, {'team_source', 'team_template_id', 'scenario', 'task', 'mode', 'text',
-                      'network', 'goal_calls', 'agent_steps', 'acceptance_criteria'}, '会话请求')
+                      'network', 'goal_calls', 'agent_steps', 'acceptance_criteria', 'profile'}, '会话请求')
         mode = data.get('mode', 'live')
         if mode not in {'live', 'offline'}:
             raise ValueError('Unknown mode')
@@ -248,7 +248,11 @@ class Application:
                 if prompt and mode != 'offline':
                     scene['tasks'] = [{'id': 'chat-initial', 'prompt': prompt, 'checks': [], 'criteria': []}]
         scene = validate_suite({'version': 1, 'scenarios': [scene]})['scenarios'][0]
-        scene = apply_profile({'scenarios': [scene]}, 'classroom', data.get('network', 'off'))['scenarios'][0]
+        profile = data.get('profile', 'standard')
+        if profile not in {'standard', 'classroom'}:
+            raise ValueError('profile must be standard or classroom')
+        # standard keeps 80k characters of context before compaction; classroom (24k) is the economy option.
+        scene = apply_profile({'scenarios': [scene]}, profile, data.get('network', 'off'))['scenarios'][0]
         if 'network' in data and data['network'] not in {'on', 'off'}:
             raise ValueError('network must be on or off')
         for field, target, maximum in [('goal_calls', 'max_model_calls', 1000), ('agent_steps', 'max_steps', 300)]:
@@ -279,7 +283,8 @@ class Application:
                         'memory_policy': 'session_namespace' if isolated else 'scenario_namespace',
                         'cross_session_memory': not isolated, 'mode': mode,
                         'sandbox': 'local' if mode == 'offline' else 'docker',
-                        'network': scene['network'], 'goal_policy': copy.deepcopy(scene['goal_policy']),
+                        'network': scene['network'], 'profile': scene['profile'],
+                        'goal_policy': copy.deepcopy(scene['goal_policy']),
                         'spec_overrides': copy.deepcopy(scene['spec_overrides'])}
             scene['team_snapshot'] = copy.deepcopy(snapshot)
             root = self.root / sid

@@ -32,8 +32,9 @@ a self-contained brief with inputs and expected outputs. Do not redo a teammate'
 merge their branches, run one quick end-to-end check, then git_submit and git_publish so main
 holds the deliverables, and report. Even if you wrote the deliverable yourself, before you
 deliver anything with calculations or hard limits, delegate an independent check to the
-teammate whose role fits (risk or research for figures, fact_checker or editor for claims and
-word counts, qa for software): recompute the numbers, recount the words, and report
+teammate whose title and duties fit (a risk or research role for figures, a fact-checking or
+editing role for claims and word counts, a testing role for software), using that teammate's
+agent ID from your roster: recompute the numbers, recount the words, and report
 discrepancies; then fix them.
 
 If you were given a task: do it, check it once with the quickest meaningful test, and report.
@@ -348,6 +349,8 @@ def main(argv=None):
     # Parent passes fresh SANDBOX_ROOT / EVENT_LOG before this first runtime import.
     try:
         import runtime
+        from runtime.sandbox import remove_containers_on_terminate
+        remove_containers_on_terminate()  # the runner stops workers with SIGTERM on Ctrl-C
         from orchestrator.cli import terminal_human
         from orchestrator.team import auto_human
         if job["mode"] == "live" and runtime.config.LLM_API_KEY and runtime.config.SANDBOX_MODE == "docker":
@@ -362,6 +365,9 @@ def main(argv=None):
             if image.returncode:
                 raise RuntimeError("Sandbox image missing. Build it first: docker build -t "
                                    + runtime.config.SANDBOX_IMAGE + " -f runtime/Dockerfile .")
+            compose = subprocess.run(["docker", "compose", "version"], capture_output=True, text=True, timeout=15)
+            if compose.returncode:
+                raise RuntimeError("Docker Compose is unavailable; sandboxes start through it.")
         if job["mode"] == "offline":
             from .offline import ScriptedRuntime
             runtime = ScriptedRuntime(runtime, job["scene"].get("offline_responses", {}))

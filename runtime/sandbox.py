@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -203,6 +204,19 @@ def _remove_containers() -> None:
     # Containers last as long as the process that uses them. Workspaces stay on disk.
     if _running:
         subprocess.run(["docker", "rm", "--force", *_running], capture_output=True)
+
+
+def remove_containers_on_terminate() -> None:
+    """Make SIGTERM remove this process's containers; atexit alone does not run on it.
+
+    Exits at once rather than raising SystemExit, which would wait for agent threads first.
+    Call from the main thread of a worker process.
+    """
+    def terminate(signum, _frame):
+        _remove_containers()
+        os._exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
 
 
 def _docker(*args: str, input: str | None = None) -> None:

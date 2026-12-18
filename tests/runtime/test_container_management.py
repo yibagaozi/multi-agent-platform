@@ -76,3 +76,13 @@ def test_cleanup_refuses_inconsistent_ownership(tmp_path, change):
     else:
         candidate["mounts"].append({"type": "bind", "source": str(tmp_path.parent), "target": "/extra"})
     assert not owned_stopped(candidate, tmp_path)
+
+
+def test_sigterm_removes_this_process_containers_before_exiting(monkeypatch):
+    handlers, removed, exits = {}, [], []
+    monkeypatch.setattr(sandbox.signal, 'signal', lambda sig, handler: handlers.__setitem__(sig, handler))
+    monkeypatch.setattr(sandbox, '_remove_containers', lambda: removed.append(True))
+    monkeypatch.setattr(sandbox.os, '_exit', exits.append)
+    sandbox.remove_containers_on_terminate()
+    handlers[sandbox.signal.SIGTERM](sandbox.signal.SIGTERM, None)
+    assert removed == [True] and exits == [128 + sandbox.signal.SIGTERM]

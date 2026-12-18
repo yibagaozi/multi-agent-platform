@@ -321,3 +321,27 @@ def test_chat_rejects_invalid_single_turn_budget_before_starting_worker(server, 
     _, base = server
     response = requests.post(base + '/api/sessions', json={'mode': 'offline', field: value}, timeout=5)
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize('profile,context', [(None, 80000), ('classroom', 24000)])
+def test_sessions_default_to_the_standard_context_and_keep_classroom_as_an_option(server, profile, context):
+    app, base = server
+    body = {'mode': 'offline'} | ({'profile': profile} if profile else {})
+    response = requests.post(base + '/api/sessions', json=body, timeout=5)
+    assert response.status_code == 200, response.text
+    sid = response.json()['id']
+    session = app.sessions[sid]
+    job = json.loads((session.root / 'ui-job.json').read_text(encoding='utf-8'))
+    assert job['scene']['spec_overrides']['context_chars'] == context
+    assert job['team_snapshot']['profile'] == (profile or 'standard')
+    until(lambda: session.status in {'idle', 'error'})
+    requests.post(base + f'/api/sessions/{sid}/command', json={'type': 'finish'}, timeout=5).raise_for_status()
+    until(lambda: session.process.poll() is not None)
+    run = json.loads((session.root / 'run.json').read_text(encoding='utf-8'))
+    assert run['profile'] == (profile or 'standard')
+
+
+def test_sessions_reject_unknown_profiles(server):
+    _, base = server
+    response = requests.post(base + '/api/sessions', json={'mode': 'offline', 'profile': 'turbo'}, timeout=5)
+    assert response.status_code == 400

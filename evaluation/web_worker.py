@@ -35,6 +35,8 @@ def human(agent_id, request):
 def main():
     job = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
     import runtime
+    from runtime.sandbox import remove_containers_on_terminate
+    remove_containers_on_terminate()  # ending a session stops this worker with SIGTERM
     from runtime.llm import set_stream_observer
     from .worker import run_scenario
     from .recording import write_json
@@ -44,7 +46,8 @@ def main():
     if job['mode'] == 'live' and runtime.config.LLM_API_KEY:
         for command, message in [(['docker', 'info', '--format', '{{.ServerVersion}}'], 'Docker 未启动'),
                                  (['docker', 'image', 'inspect', runtime.config.SANDBOX_IMAGE],
-                                  '沙箱镜像不存在，请先执行 docker build -t multi-agent-sandbox -f runtime/Dockerfile .')]:
+                                  '沙箱镜像不存在，请先执行 docker build -t multi-agent-sandbox -f runtime/Dockerfile .'),
+                                 (['docker', 'compose', 'version'], 'Docker Compose 不可用，沙箱需要它启动')]:
             result = subprocess.run(command, capture_output=True, text=True, timeout=15)
             if result.returncode:
                 raise RuntimeError(message)
@@ -76,7 +79,7 @@ def main():
     # Match the report format used by the terminal evaluator.
     write_json(directory.parent.parent / 'run.json', {'run_id': job['id'], 'mode': job['mode'],
                'scenario_ids': [scene['id']], 'human': 'interactive', 'memory': 'on',
-               'profile': 'classroom', 'network': scene['network'],
+               'profile': scene.get('profile', 'standard'), 'network': scene['network'],
                'team_source': job.get('team_snapshot', {}).get('team_source', 'legacy')})
     write_json(directory.parent.parent / 'suite.json', {'version': 1, 'scenarios': [scene]})
     generate_report(directory.parent.parent)

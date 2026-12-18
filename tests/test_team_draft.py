@@ -128,7 +128,7 @@ def test_http_success_uses_private_environment_and_no_template_or_session(server
     args, options = calls[0]
     assert args[-1] == 'evaluation.team_draft' and 'test-private-value' not in str(args)
     assert json.loads(options['input']) == {'prompt': 'team'}
-    assert options['timeout'] == 120 and options['env']['LLM_MAX_TOKENS'] == '4096'
+    assert options['timeout'] == 200 and options['env']['LLM_MAX_TOKENS'] == '8192'
     assert options['env']['LLM_API_KEY'] == 'test-private-value'
     assert options['env']['LLM_TRUST_ENV'] == 'false'
     assert dict(os.environ) == original
@@ -213,7 +213,7 @@ def test_child_uses_runtime_stream_client_and_separate_token_log(server):
         mock.shutdown()
         mock.server_close()
     assert len(calls) == 1
-    assert calls[0]['max_tokens'] == 4096 and 'tools' not in calls[0]
+    assert calls[0]['max_tokens'] == 8192 and 'tools' not in calls[0]
     assert calls[0]['model'] == 'offline-draft-model'
     log = (app.root / 'team-draft-events.jsonl').read_text(encoding='utf-8')
     events = [json.loads(line) for line in log.splitlines()]
