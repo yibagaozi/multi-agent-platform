@@ -320,8 +320,7 @@ class Team:
                 if continuation is None:
                     self._goal_records[task_id] = {'agent_id': agent_id, 'text': text,
                         'start': start, 'segments': [], 'checks': [], 'result': None,
-                        'participants': {agent_id}, 'evidence': EvidenceStore(),
-                        'delegated_branches': set(), 'merged_branches': set()}
+                        'participants': {agent_id}, 'evidence': EvidenceStore()}
                 goal_data = self._goal_records[task_id]
                 start = goal_data['start']
         elif task_id.split('.')[0] in self._goal_records:
@@ -423,14 +422,6 @@ class Team:
                 with self._lock:
                     goal_data['result'] = res
             if kind == "subtask":
-                root = task_id.split('.')[0]
-                if root in self._goal_records:
-                    with self._lock:
-                        record = self._goal_records.get(root)
-                        if record is not None:
-                            if progress.branch_saved:
-                                record['delegated_branches'].add(agent_id)
-                            record['merged_branches'].update(progress.merged_branches)
                 handoff = self._hand_off(agent_id, res, saved)
                 if budget and (_loop_stuck(res)
                                or res.stop_reason in {'empty_final', 'max_steps', 'deadline', 'unverified_finish'}):
@@ -518,15 +509,9 @@ class Team:
             record = self._goal_records.get(root)
             if record is not None and '.' not in task_id:
                 prior = [s.progress for s in record['segments'] if s.progress is not None]
-                merged = set(record['merged_branches'])
-                for seg in record['segments']:
-                    if seg.progress is not None:
-                        merged.update(seg.progress.merged_branches)
-                unmerged = sorted(b for b in record['delegated_branches']
-                                  if b not in merged and b != record['agent_id'])
             else:
-                prior, unmerged = [], []
-        return {'before_digest': before, 'prior_progress': prior, 'unmerged_branches': unmerged}
+                prior = []
+        return {'before_digest': before, 'prior_progress': prior, 'unmerged_branches': []}
 
     def _can_delegate(self, agent_id: str, task_id: str) -> bool:
         """Whether at least one delegation target could pass depth, cycle and budget checks."""
@@ -723,6 +708,21 @@ class Team:
             with self._lock:
                 self._waits[ctx.agent_id].difference_update(names)
                 waiting = self._waiting.pop(ctx.task_id, None)
+
+        # Record partial delegation progress and per-subtask saved branches for verification.
+        ctx.delegated_work = any(
+            res.ok or (res.progress is not None and (
+                res.progress.changed_paths or res.progress.successful_writes or res.progress.deleted_paths
+            ))
+            for _, _, res in results
+        )
+        for target, _, res in results:
+            if res.progress is not None:
+                for b in res.progress.merged_branches:
+                    if b not in ctx.merged_by_children:
+                        ctx.merged_by_children.append(b)
+                if res.progress.branch_saved and target not in ctx.saved_branches:
+                    ctx.saved_branches.append(target)
 
         # Keep all actors' facts ahead of any long narrative. The unprofiled
         # text-mode API retains its existing delegation text for scripted clients.

@@ -9,6 +9,29 @@ if TYPE_CHECKING:
     from .agent import ToolOutcome
 
 
+def _norm_path(raw: str) -> str | None:
+    path = raw.replace('\\', '/').strip()
+    if path == '/workspace':
+        return None
+    if path.startswith('/workspace/'):
+        path = path[len('/workspace/'):]
+    while path.startswith('./'):
+        path = path[2:]
+    if not path or path.startswith('/'):
+        return None
+    norm = posixpath.normpath(path)
+    if norm in ('', '.') or norm == '..' or norm.startswith('../'):
+        return None
+    return norm
+
+
+def _norm_branch(raw: str) -> str:
+    branch = raw.strip()
+    if branch.startswith('origin/'):
+        branch = branch[len('origin/'):]
+    return branch
+
+
 def _short(text: str, limit: int) -> str:
     text = ' '.join(text.split())
     return text if len(text) <= limit else text[:limit - 1] + '…'
@@ -37,8 +60,12 @@ class TaskProgress:
     web_failed: int = 0
     web_budget_rejected: int = 0
     edits_since_check: bool = False
+    edits_since_tests: bool = False
+    edits_since_python: bool = False
     had_delegate_or_merge: bool = False
     merged_branches: list[str] = field(default_factory=list)
+    pending_merges: list[str] = field(default_factory=list)
+    unresolved_failed_edit_paths: list[str] = field(default_factory=list)
     verification_note: str | None = None
 
     @classmethod
@@ -50,26 +77,45 @@ class TaskProgress:
 
     def observe(self, item: ToolOutcome):
         if item.name in ('write_file', 'update_file'):
+            raw_path = item.args.get('path') if isinstance(item.args, dict) else None
+            path = _norm_path(raw_path) if isinstance(raw_path, str) else None
             if not item.ok:
                 self.failed_edits += 1
                 self.last_edit_error = item.output_excerpt[:1000] or item.error_type
-            elif isinstance(item.args.get('path'), str):
+                if path and path not in self.unresolved_failed_edit_paths:
+                    self.unresolved_failed_edit_paths.append(path)
+            elif path:
                 self.edits_since_check = True
-                path = posixpath.normpath(item.args['path'].replace('\\', '/'))
+                self.edits_since_tests = True
+                self.edits_since_python = True
                 if path not in self.successful_writes:
                     self.successful_writes.append(path)
+                if path in self.unresolved_failed_edit_paths:
+                    self.unresolved_failed_edit_paths.remove(path)
         elif item.name == 'delete_file' and item.ok:
             self.edits_since_check = True
+            self.edits_since_tests = True
+            self.edits_since_python = True
         elif item.name == 'git_merge' and item.ok:
             self.edits_since_check = True
+            self.edits_since_tests = True
+            self.edits_since_python = True
             self.had_delegate_or_merge = True
             branch = item.args.get('branch') if isinstance(item.args, dict) else None
-            if isinstance(branch, str) and branch.strip() and branch.strip() not in self.merged_branches:
-                self.merged_branches.append(branch.strip())
+            if isinstance(branch, str) and branch.strip():
+                norm_b = _norm_branch(branch)
+                if norm_b and norm_b not in self.merged_branches:
+                    self.merged_branches.append(norm_b)
+                if norm_b in self.pending_merges:
+                    self.pending_merges.remove(norm_b)
         elif item.name == 'delegate' and item.ok:
             self.had_delegate_or_merge = True
         elif item.name in ('run_python', 'run_tests'):
             self.edits_since_check = False
+            if item.name == 'run_tests':
+                self.edits_since_tests = False
+            elif item.name == 'run_python':
+                self.edits_since_python = False
             self.last_check = item.name
             check = self.checks.setdefault(item.name, Check())
             check.count += 1
@@ -110,11 +156,30 @@ class TaskProgress:
                 total.edits_since_check = True
             elif facts.last_check:
                 total.edits_since_check = False
+            if facts.edits_since_tests:
+                total.edits_since_tests = True
+            elif 'run_tests' in facts.checks:
+                total.edits_since_tests = False
+            if facts.edits_since_python:
+                total.edits_since_python = True
+            elif 'run_python' in facts.checks:
+                total.edits_since_python = False
             if facts.had_delegate_or_merge:
                 total.had_delegate_or_merge = True
             for branch in facts.merged_branches:
                 if branch not in total.merged_branches:
                     total.merged_branches.append(branch)
+                if branch in total.pending_merges:
+                    total.pending_merges.remove(branch)
+            for branch in facts.pending_merges:
+                if branch not in total.pending_merges:
+                    total.pending_merges.append(branch)
+            for path in facts.successful_writes:
+                if path in total.unresolved_failed_edit_paths:
+                    total.unresolved_failed_edit_paths.remove(path)
+            for path in facts.unresolved_failed_edit_paths:
+                if path not in total.unresolved_failed_edit_paths:
+                    total.unresolved_failed_edit_paths.append(path)
             if facts.verification_note:
                 total.verification_note = facts.verification_note
         return total

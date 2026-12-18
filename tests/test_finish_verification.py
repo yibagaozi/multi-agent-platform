@@ -193,12 +193,21 @@ def test_text_only_nudge_then_verified_fallback_and_unverified_on_failed_check(t
     assert 'call finish(...)' in rt.chat_calls[1]['messages'][-1]['content']
     assert res.verification['source'] == 'text_fallback'
 
-    # With a failing run_tests and no open_issues, 2nd text reply fails verification -> unverified_finish.
-    rt2 = FakeRuntime([call('run_tests', {'path': '.'}), say('Looks done'), say('Still done')],
+    # With a failing run_tests and no open_issues, 2nd text reply gets one rejection nudge with the
+    # failure; a 3rd text reply ends as unverified_finish (while calling finish with open_issues passes).
+    rt2 = FakeRuntime([call('run_tests', {'path': '.'}), say('Looks done'), say('Still done'), say('Still done')],
                       tools=ALL_TOOLS, root=tmp_path, results={'run_tests': fail('runtime_error', 'boom')})
     res2 = Agent(AgentSpec('dev', 'p', completion='finish'), rt2).run('t', 'test')
     assert not res2.ok and res2.stop_reason == 'unverified_finish'
+    assert 'run_tests' in rt2.chat_calls[3]['messages'][-1]['content']
     assert res2.verification['source'] == 'text_fallback' and res2.verification['hard_fails']
+
+    rt3 = FakeRuntime([
+        call('run_tests', {'path': '.'}), say('Looks done'), say('Still done'),
+        finish_call('Tests failing', artifacts=[], checks=['pytest'], open_issues=['boom']),
+    ], tools=ALL_TOOLS, root=tmp_path, results={'run_tests': fail('runtime_error', 'boom')})
+    res3 = Agent(AgentSpec('dev', 'p', completion='finish'), rt3).run('t', 'test')
+    assert res3.ok and res3.stop_reason == 'final_answer'
 
 
 def test_finish_mode_ask_pm_consultation_uses_text_and_hides_finish(tmp_path):
@@ -310,3 +319,210 @@ def test_completion_profile_and_legacy_config_compatibility():
         }]}
         with pytest.raises(ValueError, match='completion'):
             validate_suite(bad_suite)
+
+
+# --- 6. Independent review probe scenarios (B1, B2, N1-N7) -------------------------------
+
+
+def test_b1a_probe1_r3_pattern_via_prose_text_fallback_is_unverified(tmp_path):
+    rt = FakeRuntime([
+        call('update_file', {'path': 'backend.py', 'old': 'x', 'new': 'y'}, call_id='u1'),
+        call('update_file', {'path': 'backend.py', 'old': 'a', 'new': 'b'}, call_id='u2'),
+        say('I updated backend.py and all tests pass.'),
+        say('I updated backend.py and all tests pass.'),
+        say('I updated backend.py and all tests pass.'),
+    ], tools=ALL_TOOLS, root=tmp_path, results={'update_file': fail('invalid_args', 'Snippet not found')})
+    (rt.create_sandbox('dev').workspace_dir / 'backend.py').write_text('def main(): pass\n')
+    res = Agent(AgentSpec('dev', 'p', completion='finish'), rt).run('t', 'extend')
+    assert not res.ok and res.stop_reason == 'unverified_finish'
+    assert res.verification['status'] == 'unverified'
+    assert any('unresolved failed edit' in f for f in res.verification['hard_fails'])
+    assert 'Finish rejected' in rt.chat_calls[-1]['messages'][-1]['content']
+
+
+def test_b1b_probe2_empty_artifacts_with_failed_edit_and_unrun_checks(tmp_path):
+    # Empty open_issues -> rejected; honest open_issues -> accepted with warnings.
+    rt = FakeRuntime([
+        call('update_file', {'path': 'backend.py', 'old': 'x', 'new': 'y'}, call_id='u1'),
+        finish_call('Implemented backend.py; pytest 12 passed', artifacts=[], checks=['pytest -q: 12 passed']),
+        finish_call('Could not edit backend.py', artifacts=[], checks=['pytest -q: 12 passed'],
+                    open_issues=['update_file failed: snippet not found']),
+    ], tools=ALL_TOOLS, root=tmp_path, results={'update_file': fail('invalid_args', 'Snippet not found')})
+    res = Agent(AgentSpec('dev', 'p', completion='finish'), rt).run('t', 'extend')
+    assert res.ok and res.stop_reason == 'final_answer'
+    assert '[verification_failed]' in tool_replies(res)[1]
+    assert any('no run_tests/run_python' in w for w in res.verification['warnings'])
+    assert any('unresolved failed edit' in w for w in res.verification['warnings'])
+
+
+def test_b1c_probe3_incidental_write_does_not_defeat_per_artifact_rule_b(tmp_path):
+    rt = FakeRuntime([
+        call('update_file', {'path': 'backend.py', 'old': 'x', 'new': 'y'}, call_id='u1'),
+        call('write_file', {'path': 'NOTES.md', 'content': 'notes'}, call_id='w1'),
+        finish_call('Updated backend.py', artifacts=['backend.py']),
+        finish_call('Updated notes only', artifacts=['NOTES.md'], open_issues=['backend.py edit failed']),
+    ], tools=ALL_TOOLS, root=tmp_path, results={'update_file': fail('invalid_args', 'Snippet not found')})
+    rt._results['write_file'] = disk_write(rt)
+    (rt.create_sandbox('dev').workspace_dir / 'backend.py').write_text('def main(): pass\n')
+    res = Agent(AgentSpec('dev', 'p', completion='finish'), rt).run('t', 'extend')
+    assert res.ok and '[verification_failed]' in tool_replies(res)[2]
+    assert 'backend.py' in tool_replies(res)[2]
+
+
+def test_b2_n2_probe4_jinja_html_fragment_and_directory_artifact_pass(tmp_path):
+    rt = FakeRuntime([
+        call('write_file', {'path': 'templates/index.html',
+                            'content': '{% extends "base.html" %}{% block body %}<h1>Hi</h1>{% endblock %}'},
+             call_id='w1'),
+        finish_call('Added page', artifacts=['templates/index.html', 'templates/']),
+    ], tools=ALL_TOOLS, root=tmp_path)
+    rt._results['write_file'] = disk_write(rt)
+    res = Agent(AgentSpec('dev', 'p', completion='finish'), rt).run('t', 'page')
+    assert res.ok and res.stop_reason == 'final_answer'
+    assert not res.verification['hard_fails']
+    assert any('directory' in w and 'templates' in w for w in res.verification['warnings'])
+
+
+def test_b2_n3_probe5_jsonc_and_preexisting_untouched_syntax_warning(tmp_path):
+    # Changed tsconfig.json with comments -> hard fail; pre-existing untouched broken files -> warning only.
+    rt = FakeRuntime([
+        call('write_file', {'path': 'tsconfig.json',
+                            'content': '{\n // strict\n "compilerOptions": {"strict": true}\n}'}, call_id='w1'),
+        finish_call('cfg', artifacts=['tsconfig.json']),
+        call('write_file', {'path': 'tsconfig.json',
+                            'content': '{"compilerOptions": {"strict": true}}'}, call_id='w2'),
+        finish_call('cfg fixed', artifacts=['tsconfig.json', 'legacy.json', 'legacy.py']),
+    ], tools=ALL_TOOLS, root=tmp_path)
+    rt._results['write_file'] = disk_write(rt)
+    ws = rt.create_sandbox('dev').workspace_dir
+    (ws / 'legacy.json').write_text('{\n // pre-existing comment\n "a": 1\n}')
+    (ws / 'legacy.py').write_text('def old_broken(:\n')
+    res = Agent(AgentSpec('dev', 'p', completion='finish'), rt).run('t', 'cfg')
+    assert res.ok and '[verification_failed]' in tool_replies(res)[1]
+    assert any('invalid JSON in legacy.json' in w for w in res.verification['warnings'])
+    assert any('syntax error in legacy.py' in w for w in res.verification['warnings'])
+
+
+def test_n1_probe6_exploratory_run_python_failure_after_passing_run_tests_warns_only(tmp_path):
+    rt = FakeRuntime([
+        call('write_file', {'path': 'a.py', 'content': 'x=1\n'}, call_id='w1'),
+        call('run_tests', {}, call_id='t1'),
+        call('run_python', {'code': 'import a; a.y'}, call_id='p1'),
+        say('Done: a.py defines x.'),
+        say('Done: a.py defines x.'),
+    ], tools=ALL_TOOLS, root=tmp_path, results={'run_python': fail('runtime_error', 'AttributeError')})
+    rt._results['write_file'] = disk_write(rt)
+    res = Agent(AgentSpec('dev', 'p', completion='finish'), rt).run('t', 'x')
+    assert res.ok and res.stop_reason == 'final_answer'
+    assert not res.verification['hard_fails']
+    assert any('run_python' in w for w in res.verification['warnings'])
+
+
+def test_n4_three_identical_invalid_finish_calls_end_as_unverified_not_stuck(tmp_path):
+    bad = call(FINISH, {'summary': ''}, call_id='f')
+    rt = FakeRuntime([
+        call('write_file', {'path': 'work.txt', 'content': 'keep me'}),
+        bad, bad, bad,
+        finish_call('Recovered', artifacts=['work.txt']),
+    ], tools=ALL_TOOLS, root=tmp_path)
+    rt._results['write_file'] = disk_write(rt, 'pm')
+    team = Team(rt, goal_policy=GoalPolicy(recovery_rounds=1, recovery_calls=3),
+                spec_overrides={'completion': 'finish', 'max_repeat_errors': 3})
+    res = team.assign('write')
+    assert res.ok and res.attempts[0]['stop_reason'] == 'unverified_finish'
+    assert (tmp_path / 'pm/workspace/work.txt').read_text() == 'keep me'
+
+    # 3rd invalid finish inside a mixed batch must still drain sibling tool calls so pairing stays valid.
+    mixed_3rd = LLMResponse(None, tool_calls=[
+        {'id': 'f3', 'name': FINISH, 'args': {'summary': ''}},
+        {'id': 'r1', 'name': 'read_file', 'args': {'path': 'work.txt'}},
+    ])
+    rt2 = FakeRuntime([bad, bad, mixed_3rd], tools=ALL_TOOLS, root=tmp_path)
+    res2 = Agent(AgentSpec('dev', 'p', max_steps=6, completion='finish', max_repeat_errors=3), rt2).run('t', 'go')
+    assert not res2.ok and res2.stop_reason == 'unverified_finish'
+    assert not pairing_errors(res2.new_messages)
+
+
+def test_n1_pre_edit_failed_run_python_cleared_by_edit_and_passing_run_tests(tmp_path):
+    rt = FakeRuntime([
+        call('run_python', {'code': '1/0'}),
+        call('write_file', {'path': 'a.py', 'content': 'x = 1\n'}),
+        call('run_tests', {'path': '.'}),
+        finish_call('Fixed and tested', artifacts=['a.py'], checks=['run_tests: passed']),
+    ], tools=ALL_TOOLS, root=tmp_path)
+    rt._results['run_python'] = fail('ZeroDivisionError', 'command_failed')
+    rt._results['write_file'] = disk_write(rt, 'dev')
+    rt._results['run_tests'] = ok('1 passed')
+    res = Agent(AgentSpec('dev', 'p', max_steps=6, completion='finish'), rt).run('t', 'fix')
+    assert res.ok and res.verification['status'] == 'verified'
+    assert not any('run_python' in w for w in res.verification['warnings'])
+
+
+def test_n5_final_only_mixed_and_invalid_and_non_finish_calls_return_program_handoff(tmp_path):
+    mixed = LLMResponse(None, tool_calls=[
+        {'id': 'w1', 'name': 'write_file', 'args': {'path': 'a.txt', 'content': 'no'}},
+        {'id': 'f1', 'name': FINISH, 'args': {'summary': 'done', 'artifacts': [], 'checks': [], 'open_issues': []}},
+    ])
+    for bad_reply in [mixed, call(FINISH, {'summary': ''}), call('write_file', {'path': 'a.txt', 'content': 'no'})]:
+        rt = FakeRuntime([bad_reply], tools=ALL_TOOLS, root=tmp_path)
+        res = Agent(AgentSpec('dev', 'p', max_steps=1, finalize_steps=1, completion='finish'), rt).run('t', 'go')
+        assert not res.ok and res.stop_reason == 'max_steps'
+        assert '程序交付摘要' in res.output and res.delivery.get('source') == 'program'
+        assert not pairing_errors(res.new_messages)
+
+
+def test_n6_per_subtask_merge_tracking_and_origin_prefix_normalization(tmp_path):
+    # First subtask merged via origin/dev-1 clears pending; second subtask to dev-1 re-marks dev-1 unmerged.
+    scripts = {
+        'pm': [
+            call('delegate', {'agent': 'dev-1', 'task': 'step 1'}),
+            call('git_merge', {'branch': 'origin/dev-1'}),
+            call('delegate', {'agent': 'dev-1', 'task': 'step 2'}),
+            finish_call('Done without merging step 2', artifacts=[]),
+        ],
+        'dev-1': [
+            finish_call('step 1 done', artifacts=[]),
+            finish_call('step 2 done', artifacts=[]),
+        ],
+    }
+    rt = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts, root=tmp_path)
+    res = Team(rt, goal_policy=GoalPolicy(), spec_overrides={'completion': 'finish'}).assign('build')
+    assert res.ok and any('dev-1' in w for w in res.verification['warnings'])
+
+    # Merging origin/dev-1 after step 2 clears the warning.
+    scripts2 = {
+        'pm': [
+            call('delegate', {'agent': 'dev-1', 'task': 'step 1'}),
+            call('git_merge', {'branch': 'origin/dev-1'}),
+            finish_call('All merged', artifacts=[]),
+        ],
+        'dev-1': [finish_call('step 1 done', artifacts=[])],
+    }
+    rt2 = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts2, root=tmp_path)
+    res2 = Team(rt2, goal_policy=GoalPolicy(), spec_overrides={'completion': 'finish'}).assign('build')
+    assert res2.ok and not any('unmerged' in w for w in res2.verification['warnings'])
+
+
+def test_n7_partial_delegate_counts_as_recorded_work(tmp_path):
+    # dev-1 succeeds and writes a.py; dev-2 fails (max_steps) -> delegate ToolResult has ok=False,
+    # yet lead's TaskProgress must still record had_delegate_or_merge=True.
+    scripts = {
+        'pm': [
+            call('delegate', {'assignments': [{'agent': 'dev-1', 'task': 'write a'}, {'agent': 'dev-2', 'task': 'write b'}]}),
+            finish_call('Partial delivery', artifacts=['a.py'], open_issues=['dev-2 timed out']),
+        ],
+        'dev-1': [
+            call('write_file', {'path': 'a.py', 'content': 'x = 1\n'}),
+            finish_call('wrote a.py', artifacts=['a.py']),
+        ],
+        'dev-2': [call('read_file', {'path': 'a.py'})],
+    }
+    rt = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts, root=tmp_path)
+    rt._results['write_file'] = disk_write(rt, 'dev-1')
+    # Mirror a.py in pm workspace as if synced/available, without pm writing it directly.
+    (rt.create_sandbox('pm').workspace_dir / 'a.py').write_text('x = 1\n')
+    team = Team(rt, goal_policy=GoalPolicy(), spec_overrides={'completion': 'finish'})
+    team.members['dev-2'].agent.spec.max_steps = 1
+    res = team.assign('build both')
+    assert res.ok and res.progress.had_delegate_or_merge
+    assert not res.verification['hard_fails']

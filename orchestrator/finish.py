@@ -164,8 +164,22 @@ def verify_finish(
             seen_paths.add(norm)
             norm_artifacts.append(norm)
 
+    changed: set[str] | None = None
+    deleted: set[str] = set()
+    root = _workspace_root(runtime, agent_id)
+    if root is not None:
+        after_digest = workspace_digest(runtime, agent_id)
+        if before_digest is not None and after_digest is not None:
+            changed = {p for p in after_digest if before_digest.get(p) != after_digest[p]}
+            deleted = set(before_digest.keys() - after_digest.keys())
+
+    has_unresolved_failed_edit = bool(
+        progress.unresolved_failed_edit_paths
+        or (progress.failed_edits > 0 and not progress.successful_writes)
+    )
+    unresolved_paths = set(progress.unresolved_failed_edit_paths)
+
     if artifacts:
-        root = _workspace_root(runtime, agent_id)
         for bad in invalid_paths:
             hard_fails.append(f"artifact path is invalid or outside workspace: {bad}")
 
@@ -175,27 +189,37 @@ def verify_finish(
         else:
             for rel in norm_artifacts:
                 target = (root / rel).resolve()
-                if not target.is_relative_to(root) or not target.is_file():
+                if not target.is_relative_to(root) or not target.exists():
                     hard_fails.append(f"declared artifact does not exist: {rel}")
-                else:
+                elif target.is_dir():
+                    warnings.append(f"declared artifact is a directory (list files): {rel}")
+                elif target.is_file():
                     existing.append((rel, target))
+                else:
+                    hard_fails.append(f"declared artifact is not a regular file: {rel}")
 
-            # Rule (b): declared artifact unchanged AND zero recorded work in this task.
-            after_digest = workspace_digest(runtime, agent_id)
-            if before_digest is None or after_digest is None:
+            if changed is None:
                 unknowns.append("workspace diff unavailable")
             else:
-                changed = {p for p in after_digest if before_digest.get(p) != after_digest[p]}
-                unchanged_declared = [p for p in norm_artifacts if p not in changed]
-                if (unchanged_declared and not changed
-                        and not progress.successful_writes
-                        and not progress.had_delegate_or_merge):
-                    hard_fails.append(
-                        "declared artifact(s) unchanged with zero recorded writes, merges, or "
-                        f"delegations: {', '.join(unchanged_declared)}"
-                    )
+                no_recorded_work = (
+                    not changed
+                    and not deleted
+                    and not progress.successful_writes
+                    and not progress.had_delegate_or_merge
+                )
+                for rel, _ in existing:
+                    if rel not in changed:
+                        if rel in unresolved_paths:
+                            hard_fails.append(
+                                f"declared artifact unchanged after unresolved failed edit(s): {rel}"
+                            )
+                        elif no_recorded_work:
+                            hard_fails.append(
+                                "declared artifact unchanged with zero recorded writes, merges, or "
+                                f"delegations: {rel}"
+                            )
 
-            # Rule (c) syntax/truncation & placeholder warnings on existing declared artifacts.
+            # Syntax/truncation checks: hard fail only for files changed in this task; untouched -> warning.
             for rel, target in existing:
                 try:
                     size = target.stat().st_size
@@ -210,36 +234,63 @@ def verify_finish(
                 except OSError:
                     unknowns.append(f"could not read {rel}")
                     continue
+                changed_here = (rel in changed) if changed is not None else (rel in progress.successful_writes)
+                bucket = hard_fails if changed_here else warnings
                 suffix = target.suffix.lower()
                 if suffix == ".py":
                     try:
                         ast.parse(text, filename=rel)
                     except SyntaxError as exc:
-                        hard_fails.append(f"syntax error in {rel}: {exc.msg} (line {exc.lineno})")
+                        bucket.append(f"syntax error in {rel}: {exc.msg} (line {exc.lineno})")
                 elif suffix == ".json":
                     try:
                         json.loads(text)
                     except json.JSONDecodeError as exc:
-                        hard_fails.append(f"invalid JSON in {rel}: {exc.msg} (line {exc.lineno})")
+                        bucket.append(f"invalid JSON in {rel}: {exc.msg} (line {exc.lineno})")
                 elif suffix in (".html", ".htm"):
-                    if "</html>" not in text.casefold():
-                        hard_fails.append(f"truncated HTML in {rel}: missing closing </html>")
+                    lower = text.casefold()
+                    if ("<html" in lower or "<!doctype" in lower) and "</html>" not in lower:
+                        bucket.append(f"truncated HTML in {rel}: missing closing </html>")
                 match = _PLACEHOLDER_RE.search(text)
                 if match:
                     warnings.append(f"placeholder in {rel}")
-
-    # Rule (d): last check after last edit failed and open_issues is empty.
-    if progress.last_check:
-        last_check_obj = progress.checks.get(progress.last_check)
-        if progress.edits_since_check:
-            warnings.append(f"check results ({progress.last_check}) older than last edit")
-        elif last_check_obj is not None and last_check_obj.last_ok is False and not open_issues:
+    else:
+        # B1: catch fabricated delivery via text_fallback or empty artifacts after unresolved failed edits.
+        if source == "text_fallback" and has_unresolved_failed_edit:
             hard_fails.append(
-                f"last check ({progress.last_check}) failed after the latest edit and open_issues is empty"
+                "unresolved failed edit(s) remain; fix them or call finish(...) with open_issues"
             )
+        elif (has_unresolved_failed_edit
+              and not progress.successful_writes
+              and not progress.had_delegate_or_merge
+              and not changed
+              and not deleted):
+            if not open_issues:
+                hard_fails.append(
+                    "unresolved failed edit(s) with no recorded writes, merges, or delegations and empty open_issues"
+                )
+            else:
+                warnings.append("unresolved failed edit(s) with no recorded file changes")
 
-    if unmerged_branches:
-        warnings.append(f"unmerged teammate branch(es): {', '.join(sorted(set(unmerged_branches)))}")
+    if checks and not progress.checks:
+        warnings.append("declared checks listed but no run_tests/run_python calls were recorded")
+
+    # Rule (d) & N1: run_tests after last edit governs hard fail; run_python failure is a warning.
+    tests_check = progress.checks.get("run_tests")
+    py_check = progress.checks.get("run_python")
+    if tests_check is not None and not progress.edits_since_tests:
+        if tests_check.last_ok is False and not open_issues:
+            hard_fails.append(
+                "last check (run_tests) failed after the latest edit and open_issues is empty"
+            )
+    if py_check is not None and not progress.edits_since_python and py_check.last_ok is False and not open_issues:
+        warnings.append("last run_python failed after the latest edit")
+    if progress.last_check and progress.edits_since_check:
+        warnings.append(f"check results ({progress.last_check}) older than last edit")
+
+    all_unmerged = sorted(set(unmerged_branches or ()) | set(progress.pending_merges))
+    if all_unmerged:
+        warnings.append(f"unmerged teammate branch(es): {', '.join(all_unmerged)}")
 
     return VerificationReport(
         status="unverified" if hard_fails else "verified",

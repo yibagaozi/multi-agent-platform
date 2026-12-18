@@ -158,6 +158,9 @@ class ToolContext:
     messages: list[dict] = field(default_factory=list)
     # Only this actor's own side runs, completed while this call was blocked.
     consultations: list[TaskProgress] = field(default_factory=list)
+    delegated_work: bool = False
+    saved_branches: list[str] = field(default_factory=list)
+    merged_by_children: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -228,7 +231,10 @@ class RunState:
     step_limit: int | None = None
     write_counts: dict[str, int] = field(default_factory=dict)
     text_nudged: bool = False
+    text_fallback_rejected: bool = False
     finish_rejections: int = 0
+    last_finish_reject_err: str | None = None
+    final_only_reason: StopReason = "max_steps"
     stall_notices: int = 0
     pm_consultation: bool = False
     progress: TaskProgress = field(default_factory=TaskProgress)
@@ -372,7 +378,8 @@ def repeated_error(outcomes: list[ToolOutcome], limit: int) -> str | None:
     if len(outcomes) < limit:
         return None
     tail_outcomes = outcomes[-limit:]
-    if any(o.error_type == "no_progress" and o.name in (READ_TOOLS | {"write_file"}) for o in tail_outcomes):
+    if any(o.name == FINISH or (o.error_type == "no_progress" and o.name in (READ_TOOLS | {"write_file"}))
+           for o in tail_outcomes):
         return None
     tail = {error_fingerprint(o) for o in tail_outcomes}
     if len(tail) == 1 and None not in tail:
@@ -562,6 +569,7 @@ class Agent:
         # Guards are checked only between batches: every tool_call id in an assistant
         # message needs a matching tool message, or the next chat() call is rejected.
         while True:
+            had_queued = bool(state.queued)
             while state.queued:
                 call = state.queued.pop(0)
                 if (self.spec.completion == 'finish' and not state.pm_consultation
@@ -574,6 +582,28 @@ class Agent:
                 if isinstance(outcome, HumanRequest):
                     return self._suspend(state, outcome, start)
                 self._record(state, call.get("id", ""), call.get("name", ""), call.get("args"), outcome)
+            if had_queued and self.spec.completion == 'finish' and not state.pm_consultation:
+                if state.final_only:
+                    return self._finish_program_handoff(state, start, state.final_only_reason)
+                if state.finish_rejections >= 3 and state.last_finish_reject_err is not None:
+                    err = state.last_finish_reject_err
+                    data = {
+                        "status": "unverified",
+                        "hard_fails": [err],
+                        "warnings": [],
+                        "unknowns": [],
+                        "declared_artifacts": [],
+                        "declared_checks": [],
+                        "open_issues": [],
+                        "source": "finish_tool",
+                    }
+                    self._trace(state, "finish_verification", accepted=True, unverified=True, report=data)
+                    state.progress.verification_note = f"finish: unverified | fails: {err[:48]}"
+                    return self._finish(
+                        state, start, False, "unverified_finish",
+                        state.last_text or self._stopped(state, "unverified_finish"),
+                        verification=data,
+                    )
 
             if state.outcomes:
                 fingerprint = repeated_error(state.outcomes, self.spec.max_repeat_errors)
@@ -602,11 +632,14 @@ class Agent:
                 if stopped:
                     return self._finish(state, start, False, stopped, self._stopped(state, stopped))
             left = limit - state.steps
+            local_last = left <= 1
             if budget:
                 shared_left = budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls)
                 left = min(left, shared_left)
             closing = bool(self.spec.finalize_steps and left <= self.spec.finalize_steps)
             state.final_only = bool(self.spec.finalize_steps and left <= 1)
+            if state.final_only:
+                state.final_only_reason = 'max_steps' if local_last else 'goal_budget'
             use_finish = self.spec.completion == 'finish' and not state.pm_consultation
             blocked = set()
             if state.pm_consultation:
@@ -767,8 +800,7 @@ class Agent:
                         continue
                     return self._finish(state, start, True, "final_answer", resp.content)
                 if state.final_only:
-                    reason = 'max_steps' if state.steps >= limit else 'goal_budget'
-                    return self._finish_program_handoff(state, start, reason)
+                    return self._finish_program_handoff(state, start, state.final_only_reason)
                 if not state.text_nudged:
                     state.text_nudged = True
                     if question_redirect:
@@ -782,11 +814,14 @@ class Agent:
                             'Execution control: To deliver, call finish(...). To ask the human, call '
                             'ask_human. Otherwise continue with tools.')})
                     continue
-                return self._verify_and_complete(
+                done = self._verify_and_complete(
                     state, start,
                     {'summary': resp.content, 'artifacts': [], 'checks': [], 'open_issues': []},
-                    source='text_fallback',
+                    source='text_fallback', left=left,
                 )
+                if done is not None:
+                    return done
+                continue
             state.text_nudged = False
             batch_size = len(resp.tool_calls)
             state.queued = [dict(call, cut_off=finish == 'length', batch_size=batch_size)
@@ -844,22 +879,29 @@ class Agent:
         state.outcomes.append(outcome)
         state.progress.observe(outcome)
 
+    def _reject_invalid_finish(self, state: RunState, call_id: str, args, err: str, start: float) -> RunResult | None:
+        self._record(state, call_id, FINISH, args, _error("invalid_args", err))
+        if state.final_only:
+            return None  # caller drains batch then returns _finish_program_handoff
+        state.finish_rejections += 1
+        state.last_finish_reject_err = err
+        return None  # caller drains any sibling calls before checking finish_rejections >= 3
+
     def _handle_finish_call(self, state: RunState, call: dict, start: float) -> RunResult | None:
         call_id, args = call.get("id", ""), call.get("args")
         if call.get("batch_size", 1) > 1:
-            self._record(state, call_id, FINISH, args,
-                         _error("invalid_args", "Call `finish` alone after your other tool calls complete."))
-            return None
+            return self._reject_invalid_finish(
+                state, call_id, args, "Call `finish` alone after your other tool calls complete.", start
+            )
         if not isinstance(args, dict):
             cause = ('Arguments cut off at the token limit (finish_reason=length)'
                      if call.get('cut_off') else 'Invalid JSON')
-            self._record(state, call_id, FINISH, args,
-                         _error("invalid_args", f"{cause} for `finish`. Call `finish` with a valid JSON object."))
-            return None
+            return self._reject_invalid_finish(
+                state, call_id, args, f"{cause} for `finish`. Call `finish` with a valid JSON object.", start
+            )
         parsed, err = parse_finish_args(args)
         if err is not None:
-            self._record(state, call_id, FINISH, args, _error("invalid_args", err))
-            return None
+            return self._reject_invalid_finish(state, call_id, args, err, start)
         return self._verify_and_complete(state, start, parsed, source="finish_tool", call_id=call_id, raw_args=args)
 
     def _verify_and_complete(
@@ -871,6 +913,7 @@ class Agent:
         source: Literal["finish_tool", "text_fallback"],
         call_id: str | None = None,
         raw_args: dict | None = None,
+        left: int = 2,
     ) -> RunResult | None:
         vctx = self._verification_provider(state.task_id) if self._verification_provider else {}
         before = vctx.get("before_digest", state.before_digest)
@@ -897,12 +940,25 @@ class Agent:
                 self._record(state, call_id or "", FINISH, raw_args,
                              _error("verification_failed", format_rejection(report)))
                 return None
+            if (source == "text_fallback" and not state.text_fallback_rejected
+                    and state.finish_rejections < 2 and not state.final_only and left > 1):
+                state.text_fallback_rejected = True
+                state.finish_rejections += 1
+                self._trace(state, "finish_verification", accepted=False, unverified=False, report=data)
+                state.messages.append({
+                    "role": "user",
+                    "content": "Execution control: " + format_rejection(report)
+                               + "\nFix these issues and call finish(...), or report unresolved gaps in open_issues.",
+                })
+                return None
             self._trace(state, "finish_verification", accepted=True, unverified=True, report=data)
             if source == "finish_tool":
                 self._record(state, call_id or "", FINISH, raw_args,
                              ToolResult(True, "Finish recorded as unverified.", None, 0))
                 state.messages.append({"role": "assistant", "content": parsed["summary"]})
             state.progress.verification_note = report.fact_summary()
+            if state.final_only:
+                return self._finish_program_handoff(state, start, "unverified_finish", verification=data)
             return self._finish(state, start, False, "unverified_finish", parsed["summary"], verification=data)
 
         self._trace(state, "finish_verification", accepted=True, unverified=False, report=data)
@@ -913,8 +969,10 @@ class Agent:
         state.progress.verification_note = report.fact_summary()
         return self._finish(state, start, True, "final_answer", parsed["summary"], verification=data)
 
-    def _finish_program_handoff(self, state: RunState, start: float, reason: StopReason) -> RunResult:
-        partial = self._finish(state, start, False, reason, self._stopped(state, reason))
+    def _finish_program_handoff(
+        self, state: RunState, start: float, reason: StopReason, *, verification: dict | None = None
+    ) -> RunResult:
+        partial = self._finish(state, start, False, reason, self._stopped(state, reason), verification=verification)
         if hasattr(self._rt, "create_sandbox"):
             observed = delivery_inventory(self._rt, [state.agent_id], state.agent_id)
             delivery, summary = delivery_handoff(state.task_id, partial, observed)
@@ -1114,6 +1172,14 @@ class Agent:
         finally:
             if context.consultations:
                 state.progress = TaskProgress.combine([state.progress, *context.consultations])
+            if context.delegated_work:
+                state.progress.had_delegate_or_merge = True
+            for branch in context.merged_by_children:
+                if branch in state.progress.pending_merges:
+                    state.progress.pending_merges.remove(branch)
+            for branch in context.saved_branches:
+                if branch not in context.merged_by_children and branch not in state.progress.pending_merges:
+                    state.progress.pending_merges.append(branch)
             if tool.waits_on_others:
                 # _finish and _past_deadline add the whole stretch since `start`, this wait
                 # included, so taking it off here leaves only the agent's own time. A call
