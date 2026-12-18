@@ -76,7 +76,8 @@ def main():
     # Match the report format used by the terminal evaluator.
     write_json(directory.parent.parent / 'run.json', {'run_id': job['id'], 'mode': job['mode'],
                'scenario_ids': [scene['id']], 'human': 'interactive', 'memory': 'on',
-               'profile': 'classroom', 'network': scene['network']})
+               'profile': 'classroom', 'network': scene['network'],
+               'team_source': job.get('team_snapshot', {}).get('team_source', 'legacy')})
     write_json(directory.parent.parent / 'suite.json', {'version': 1, 'scenarios': [scene]})
     generate_report(directory.parent.parent)
     if result['status'] == 'blocked':

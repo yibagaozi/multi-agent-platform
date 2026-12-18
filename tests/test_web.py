@@ -46,6 +46,12 @@ def test_markdown_renderer_is_served_locally(server):
     assert index.text.index('src="/markdown.js"') < index.text.index('src="/app.js"')
     assert 'window.ChatMarkdown' in renderer.text
     assert 'javascript' in renderer.headers['Content-Type']
+    assert '>归档会话</button>' in index.text
+    assert '运行 Mid Test' not in index.text
+    assert all(f'id="{field}"' not in index.text for field in
+               ('midtest-entry', 'midtest-panel', 'daily-entry', 'scenario', 'task'))
+    assert all(f'id="{field}"' in index.text for field in
+               ('team', 'role-cards', 'generate-team', 'advanced', 'acceptance', 'input'))
 
 
 def test_http_offline_chat_artifacts_reports_and_replay(server):
@@ -168,6 +174,54 @@ def test_questions_require_matching_id_and_explicit_approval(tmp_path):
     session.command({'type': 'answer', 'request_id': 'q1', 'approved': False, 'text': '取消'})
     assert json.loads(session.process.stdin.getvalue())['approved'] is False
     assert session.status == 'running'
+
+
+def test_turn_timing_includes_human_and_postprocessing_but_excludes_idle(tmp_path, monkeypatch):
+    from io import StringIO
+    from types import SimpleNamespace
+    from evaluation import web
+
+    clock = SimpleNamespace(now=10)
+    monkeypatch.setattr(web, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    session = Session(None, {'id': 'chat-timing'}, tmp_path)
+    session.process = SimpleNamespace(poll=lambda: None, stdin=StringIO())
+    clock.now = 20
+    session.emit({'type': 'question', 'request_id': 'q', 'kind': 'question'})
+    clock.now = 50
+    session.command({'type': 'answer', 'request_id': 'q', 'text': 'Proceed'})
+    clock.now = 75
+    session.emit({'type': 'trace', 'event': 'task_finish', 'kind': 'goal'})
+    # Review and consolidation after execution must also be included.
+    clock.now = 90
+    session.emit({'type': 'task_complete', 'records': []})
+    assert session.events[-1]['total_elapsed_ms'] == 80000
+    session.emit({'type': 'idle'})
+    clock.now = 500
+    session.command({'type': 'task', 'text': 'Next task'})
+    clock.now = 505
+    session.emit({'type': 'task_complete', 'records': []})
+    assert session.events[-1]['total_elapsed_ms'] == 5000
+    # A sequential preset goal starts without a new browser submission.
+    clock.now = 600
+    session.emit({'type': 'trace', 'event': 'task_start', 'kind': 'goal'})
+    clock.now = 602
+    session.emit({'type': 'task_complete', 'records': []})
+    assert session.events[-1]['total_elapsed_ms'] == 2000
+    saved = [json.loads(line) for line in (tmp_path / 'chat-events.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert [e['total_elapsed_ms'] for e in saved if e['type'] == 'task_complete'] == [80000, 5000, 2000]
+
+
+def test_early_worker_failure_still_records_elapsed_time(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from evaluation import web
+
+    clock = SimpleNamespace(now=10)
+    monkeypatch.setattr(web, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    session = Session(None, {'id': 'chat-failed'}, tmp_path)
+    clock.now = 15
+    session.emit({'type': 'error', 'text': 'Worker failed before returning a task'})
+    assert session.events[-1]['total_elapsed_ms'] == 5000
+    assert session.status == 'error'
 
 
 def test_stream_collector_emits_text_before_completion_without_reasoning():

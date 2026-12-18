@@ -61,6 +61,13 @@ def generate_report(run_dir: str | Path) -> dict:
               "## Tasks", ""]
     for scene in scenarios:
         lines += [f"### {scene['scenario_id']} — {scene['status']}", ""]
+        if scene.get('team_snapshot'):
+            team = scene['team_snapshot']
+            lines += [f"Team: {team['name']}; source: {team['team_source']}; "
+                      f"template: {team.get('template_id') or 'preset'}; memory policy: {team['memory_policy']}.", ""]
+            if team['team_source'] in {'custom', 'preset'}:
+                lines += ['Daily/custom tasks are reported separately from the six Mid Test tasks. '
+                          'Cross-session experience reuse is disabled; project state is isolated per session.', '']
         if scene.get("error"):
             lines += [f"Blocked/error: {scene['error']}", ""]
         lines += ["Memory record counts before: " + json.dumps(scene.get("memory_before", {}))

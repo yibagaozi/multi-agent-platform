@@ -115,6 +115,8 @@ def run_scenario(scene: dict, runtime, directory: Path, *, run_id: str,
                           "spec_overrides": scene["spec_overrides"]},
                 "status": "running", "records": records}
     metadata["memory_before"] = {aid: len(store.list(aid)) for aid, _ in members}
+    if scene.get('team_snapshot'):
+        metadata['team_snapshot'] = scene['team_snapshot']
     write_json(directory / "config.json", scene)
 
     def persist():

@@ -8,6 +8,7 @@ command the agent runs executes inside it.
 
 import atexit
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -145,6 +146,12 @@ def _container(agent_id: str) -> str:
 
 
 def _start_container(info: SandboxInfo) -> None:
+    # Compose services share one manifest; parallel agents must not overwrite it.
+    with _setup_lock:
+        _ensure_container(info)
+
+
+def _ensure_container(info: SandboxInfo) -> None:
     name = _container(info.agent_id)
     if name in _running:
         return
@@ -158,7 +165,7 @@ def _start_container(info: SandboxInfo) -> None:
     except (OSError, subprocess.CalledProcessError) as error:
         detail = getattr(error, "stderr", None) or error
         raise RuntimeError(f"Docker sandbox unavailable: {detail}. "
-                           "Start Docker, or set SANDBOX_MODE=local.") from error
+                           "Start Docker with Docker Compose available, or set SANDBOX_MODE=local.") from error
     _running.add(name)
 
 
@@ -166,10 +173,29 @@ def _create_container(info: SandboxInfo, name: str) -> None:
     if subprocess.run(["docker", "image", "inspect", config.SANDBOX_IMAGE], capture_output=True).returncode:
         _docker("build", "--tag", config.SANDBOX_IMAGE, "-", input=DOCKERFILE.read_text())
     # Running as the host user keeps files the agent creates editable from the host.
-    user = ["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") else []
-    _docker("run", "--detach", "--name", name, "--network", "none", *user, "--env", "HOME=/tmp",
-            "--volume", f"{info.workspace_dir}:/workspace", "--volume", f"{team_repo()}:/team.git",
-            "--workdir", "/workspace", config.SANDBOX_IMAGE, "sleep", "infinity")
+    manifest = config.SANDBOX_ROOT / "compose.json"
+    project = "multi-agent-platform-" + hashlib.sha1(str(config.SANDBOX_ROOT).encode()).hexdigest()[:8]
+    definition = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {
+        "name": project, "services": {}}
+    service = {
+        "image": config.SANDBOX_IMAGE,
+        "container_name": name,
+        "network_mode": "none",
+        "environment": {"HOME": "/tmp"},
+        "working_dir": "/workspace",
+        "command": ["sleep", "infinity"],
+        "volumes": [
+            {"type": "bind", "source": str(info.workspace_dir), "target": "/workspace"},
+            {"type": "bind", "source": str(team_repo()), "target": "/team.git"},
+        ],
+        "labels": {"multi-agent-platform.sandbox-root": str(config.SANDBOX_ROOT)},
+    }
+    if hasattr(os, "getuid"):
+        service["user"] = f"{os.getuid()}:{os.getgid()}"
+    definition["services"][info.agent_id] = service
+    manifest.write_text(json.dumps(definition, ensure_ascii=False, indent=2), encoding="utf-8")
+    _docker("compose", "--project-name", project, "--file", str(manifest),
+            "up", "--detach", "--no-deps", info.agent_id)
 
 
 @atexit.register

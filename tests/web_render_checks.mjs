@@ -8,24 +8,181 @@ const browser=await chromium.launch({...(process.env.CHROME_PATH ? {executablePa
 try {
  const page=await browser.newPage({viewport:{width:1440,height:1000},deviceScaleFactor:1});
  const errors=[];page.on('pageerror',e=>errors.push(String(e)));
+ const templates=[];let submitted=null;
+ const draftRequests=[];let draftMode='success',draftGate=null;
+ const generated={name:'生成的旅行团队',members:['旅行规划师','交通分析师','住宿研究员','预算审核员'].map((title,i)=>({title,prompt:'职责 '+i+'：保留原始内容 <b>文字</b>'}))};
  await page.addInitScript(()=>{window.EventSource=class{addEventListener(){}close(){}};});
  await page.route('**/*',async route=>{
   const url=new URL(route.request().url());
   const staticFiles={'/':'index.html','/style.css':'style.css','/app.js':'app.js','/markdown.js':'markdown.js'};
   if(staticFiles[url.pathname])return route.fulfill({body:await fs.readFile(root+'/evaluation/web_static/'+staticFiles[url.pathname]),contentType:url.pathname.endsWith('.js')?'text/javascript':url.pathname.endsWith('.css')?'text/css':'text/html'});
-  if(url.pathname==='/api/config')return route.fulfill({json:{scenarios:[{id:'Newsroom',tasks:[]}]}});
+  if(url.pathname==='/api/config')return route.fulfill({json:{scenarios:[{id:'Newsroom',name:'新闻编辑团队',members:[{id:'lead',title:'总编辑',prompt:'负责整合'}],tasks:[{id:'task1',prompt:'Original task one'},{id:'task2',prompt:'Original task two'}]}]}});
+  if(url.pathname==='/api/team-draft'){
+    draftRequests.push(route.request().postDataJSON());if(draftGate)await draftGate;
+    if(draftMode==='failure')return route.fulfill({status:502,json:{error:'生成失败，请重试或手动填写。'}});
+    if(draftMode==='invalid')return route.fulfill({json:{...generated,members:generated.members.slice(0,3)}});
+    return route.fulfill({json:generated});
+  }
+  if(url.pathname==='/api/team-templates'){
+    if(route.request().method()==='POST'){
+      const data=route.request().postDataJSON(),template={...data,schema_version:1,template_id:'custom-'+String(templates.length+1).padStart(32,'0'),lead:'lead',members:data.members.map((m,i)=>({...m,id:i?'member'+i:'lead',delegates_to:i?[]:['member1','member2','member3']}))};
+      templates.push(template);return route.fulfill({json:template});
+    }
+    return route.fulfill({json:templates});
+  }
+  if(url.pathname==='/api/sessions'&&route.request().method()==='POST'){submitted=route.request().postDataJSON();return route.fulfill({json:{id:'chat-preview'}});}
   if(url.pathname.endsWith('/files')||url.pathname==='/api/sessions')return route.fulfill({json:[]});
   throw new Error('Unexpected browser request: '+url);
  });
  await page.goto('http://127.0.0.1:8879');await page.waitForFunction(()=>window.ChatMarkdown&&document.querySelector('.theme-toggle'));
+ await page.waitForFunction(()=>document.querySelector('#team').options.length>1);
+ assert.equal(await page.locator('#daily-panel').isVisible(),true);
+ assert.equal(await page.locator('#midtest-entry,#midtest-panel,#scenario,#task,.entry-tabs').count(),0);
+ assert.equal(await page.locator('#finish').textContent(),'归档会话');
+ assert.equal(await page.locator('#advanced').getAttribute('open'),null);
+ // A normal task cannot silently launch Mid Test when its input is empty.
+ await page.locator('#send').click();assert.equal(submitted,null);
+ assert((await page.locator('#notice').textContent()).includes('任务正文'));
+ await page.locator('#team').selectOption('new');
+ // Generating roles fills only a draft and preserves the separate business task.
+ await page.locator('#generate-team').click();assert.equal(draftRequests.length,0);
+ assert((await page.locator('#draft-status').textContent()).includes('团队需求'));
+ await page.locator('#team-request').fill('四人旅行团队，分别负责统筹、交通、住宿和预算');
+ await page.evaluate(()=>{$('mode').value='offline';updateEntry();});await page.locator('#generate-team').click();
+ assert.equal(draftRequests.length,0);assert((await page.locator('#draft-status').textContent()).includes('离线演示不调用模型'));
+ await page.evaluate(()=>{$('mode').value='live';updateEntry();});
+ await page.evaluate(()=>{$('input').value='Keep this business task';$('acceptance').value='Keep this acceptance criterion';});
+ let releaseDraft;draftGate=new Promise(resolve=>{releaseDraft=resolve;});
+ const firstDraft=page.waitForRequest(r=>r.url().endsWith('/api/team-draft'));
+ await page.locator('#generate-team').click();await firstDraft;
+ for(const id of ['generate-team','save-team','send','team','new'])assert.equal(await page.locator('#'+id).isDisabled(),true);
+ await page.evaluate(()=>generateTeam()); // The in-flight flag also guards programmatic duplicate clicks.
+ releaseDraft();await page.waitForFunction(()=>!document.querySelector('#generate-team').disabled);draftGate=null;
+ assert.equal(draftRequests.length,1);assert.equal(templates.length,0);assert.equal(submitted,null);
+ assert.equal(await page.locator('#team-name').inputValue(),generated.name);
+ assert.equal(await page.locator('#role-prompt-0').inputValue(),generated.members[0].prompt);
+ assert.equal(await page.locator('#role-cards b').count(),0);
+ assert.equal(await page.locator('#input').inputValue(),'Keep this business task');
+ assert.equal(await page.locator('#acceptance').inputValue(),'Keep this acceptance criterion');
+ const oldDraft=await page.evaluate(()=>editorData());
+ let confirmations=0,acceptReplacement=true;
+ const confirm=async dialog=>{confirmations++;if(acceptReplacement)await dialog.accept();else await dialog.dismiss();};page.on('dialog',confirm);
+ draftMode='failure';await page.locator('#generate-team').click();
+ await page.waitForFunction(()=>document.querySelector('#draft-status').dataset.state==='error'&&!document.querySelector('#generate-team').disabled);
+ assert.deepEqual(await page.evaluate(()=>editorData()),oldDraft);assert.equal(confirmations,1);
+ draftMode='invalid';await page.locator('#generate-team').click();
+ await page.waitForFunction(()=>document.querySelector('#draft-status').dataset.state==='error'&&!document.querySelector('#generate-team').disabled);
+ assert.deepEqual(await page.evaluate(()=>editorData()),oldDraft);assert.equal(confirmations,2);
+ acceptReplacement=false;const beforeCancel=draftRequests.length;await page.locator('#generate-team').click();
+ assert.equal(draftRequests.length,beforeCancel);assert.equal(confirmations,3);
+ assert.equal(await page.locator('#team-request').inputValue(),'四人旅行团队，分别负责统筹、交通、住宿和预算');
+ assert.equal(await page.locator('#send').isDisabled(),false);assert.equal(await page.locator('#save-team').isDisabled(),false);
+ page.off('dialog',confirm);draftMode='success';
+ await page.evaluate(()=>{$('team-name').value='';memberLabels.forEach((_,i)=>{$('role-title-'+i).value='';$('role-prompt-'+i).value='';});});
+ await page.locator('#save-team').click();assert.equal(templates.length,0);
+ assert((await page.locator('#notice').textContent()).includes('角色名称'));
+ await page.locator('#team-name').fill('旅行规划团队');
+ for(let i=0;i<4;i++){await page.locator('#role-title-'+i).fill(['旅行规划师','交通研究员','住宿研究员','预算审核员'][i]);await page.locator('#role-prompt-'+i).fill(['理解需求、安排分工，整合行程并交付。','研究交通方式、时间和费用，标明来源。','比较住宿位置、条件与价格，说明取舍。','核算费用，检查预算与行程可行性。'][i]);}
+ await page.evaluate(()=>{notice();document.activeElement?.blur();window.scrollTo(0,0);});
+ await page.screenshot({path:root+'/.evaluation/custom-team-editor.png',fullPage:true});
+ await page.locator('#role-prompt-0').fill('职责 <img src=x onerror="window.PWNED=1">\n保留原文');
+ await page.locator('#save-team').click();await page.waitForFunction(()=>document.querySelector('#team').value.startsWith('custom:'));
+ assert.equal(templates.length,1);const firstTemplate=JSON.stringify(templates[0]);
+ await page.reload();await page.waitForFunction(()=>document.querySelector('#team').options.length===3);
+ await page.locator('#team').selectOption('custom:'+templates[0].template_id);
+ await page.locator('#team-preview summary').click();
+ assert.equal(await page.locator('#team-preview .role-preview section').count(),4);
+ assert.equal(await page.locator('#team-preview img').count(),0);
+ assert((await page.locator('#team-preview').textContent()).includes('<img'));
+ assert.equal(await page.evaluate(()=>window.PWNED),undefined);
+ await page.locator('#team-preview button').click();
+ await page.locator('#role-prompt-1').fill('Changed transport duties');
+ await page.locator('#save-team').click();await page.waitForFunction(()=>document.querySelector('#team').value.endsWith('0002'));
+ assert.equal(templates.length,2);assert.equal(JSON.stringify(templates[0]),firstTemplate);
+ await page.locator('#advanced summary').click();await page.locator('#mode').selectOption('offline');
+ assert((await page.locator('#advanced summary').textContent()).includes('离线演示'));
+ await page.locator('#send').click();assert.equal(submitted,null);
+ assert((await page.locator('#notice').textContent()).includes('离线演示仅支持'));
+ await page.locator('#mode').selectOption('live');await page.locator('#advanced summary').click();
+ await page.locator('#input').fill('Plan a five-day trip');
+ await page.locator('#acceptance-settings summary').click();await page.locator('#acceptance').fill('Include a budget\nExplain transport');
+ await page.locator('#send').click();await page.waitForFunction(()=>document.querySelector('#setup').hidden);
+ assert.equal(submitted.team_source,'custom');assert.equal(submitted.acceptance_criteria.length,2);
+ assert.equal(submitted.scenario,undefined);assert.equal(submitted.task,undefined);
+ await page.evaluate(team=>event({type:'created',scenario:'test',mode:'live',tasks:[{id:'initial',prompt:'Task'}],team:{name:team.name,members:team.members,memory_policy:'session_namespace'}}),templates[1]);
+ assert.equal(await page.locator('#title').textContent(),'旅行规划团队');
+ await page.locator('#session-team summary').click();assert.equal(await page.locator('#session-team .role-preview section').count(),4);
+ assert((await page.locator('#session-team .muted').textContent()).includes('跨会话经验复用暂未启用'));
+ await page.evaluate(()=>event({type:'message',speaker:'member1',text:'**Transport ready**'}));
+ assert.equal(await page.locator('.message.assistant .author').textContent(),'成员 1 · 交通研究员');
+ await page.locator('#new').click();await page.locator('#team').selectOption('preset:Newsroom');
+ await page.locator('#input').fill('Write a new campus article');await page.locator('#send').click();await page.waitForFunction(()=>document.querySelector('#setup').hidden);
+ assert.equal(submitted.team_source,'preset');assert.equal(submitted.scenario,'Newsroom');assert.equal(submitted.task,undefined);
+ assert.equal(submitted.text,'Write a new campus article');
  await page.evaluate(async()=>{await connect('chat-preview','idle');});
  const sample='## Draft ready\n\n**Main result:** a news article and channel summaries are saved.\n\n### Deliverables\n- `article.html` — browser-ready article\n- `article.md` — editable source\n- `channel_pack.md` — email and social copy\n\n**Check:** files generated. **Open item:** source claims are still unverified.\n\n程序交付摘要\n执行正常结束；验收另行评定。\n- lead/article.html\n- lead/article.md\n工具检查：成功 3 次，失败 0 次。';
  await page.evaluate(text=>event({type:'message',speaker:'lead',text}),sample);
  assert.equal(await page.locator('.message.assistant h3').first().textContent(),'Draft ready');
  assert.equal(await page.locator('.message.assistant strong').first().textContent(),'Main result:');
  assert.equal(await page.locator('.message.assistant details[open]').count(),0);
- await page.evaluate(()=>event({type:'task_complete',records:[{kind:'goal',task_id:'demo-1',execution_ok:true,acceptance_status:'unjudged'}]}));
+ await page.evaluate(()=>event({type:'task_complete',total_elapsed_ms:65000,records:[{kind:'goal',task_id:'demo-1',execution_ok:true,acceptance_status:'unjudged',wall_ms:1000}]}));
+ assert.equal(await page.locator('.task-timing').textContent(),'本次总耗时 1 分 5 秒');
+ // Replay/continuation updates the footer without duplicating it.
+ await page.evaluate(()=>event({type:'task_complete',total_elapsed_ms:3605000,records:[{kind:'goal',task_id:'demo-1',execution_ok:false,acceptance_status:'unjudged'}]}));
+ assert.equal(await page.locator('.task-timing').count(),1);
+ assert.equal(await page.locator('.task-timing').textContent(),'本次总耗时 1 小时 5 秒');
+ await page.evaluate(()=>event({type:'task_complete',records:[{kind:'goal',task_id:'legacy',execution_ok:true,acceptance_status:'passed',wall_ms:2000}]}));
+ assert((await page.locator('.task-timing').last().textContent()).includes('执行耗时 2 秒（旧记录'));
+ await page.evaluate(()=>event({type:'task_complete',records:[{kind:'goal',task_id:'unknown',execution_ok:true,acceptance_status:'unjudged'}]}));
+ assert.equal(await page.locator('.task-timing').last().textContent(),'总耗时未记录');
+ await page.evaluate(()=>{status('finished');});
+ assert.equal(await page.locator('#status').textContent(),'会话已归档');
+ assert.equal(await page.locator('#input').isDisabled(),true);
+ assert((await page.locator('#hint').textContent()).includes('会话已归档'));
+ await page.evaluate(()=>{status('idle');});
+ assert.equal(await page.locator('#input').isDisabled(),false);
+ assert.equal(await page.locator('#finish').isVisible(),true);
  await page.screenshot({path:root+'/.evaluation/chat-output-preview.png',fullPage:true});
+ // Collapsible artifact paths retain their open state across polling and search.
+ await page.evaluate(()=>{
+   files=['report.json','outputs/article.md','outputs/article.html','outputs/research/notes.md','archive/article.md','outputs/<img onerror=bad>.md'].map((path,i)=>({path,name:path.split('/').at(-1),size:100+i,url:'/api/sessions/chat-preview/file/'+encodeURI(path)}));
+   renderFiles();
+ });
+ assert.equal(await page.locator('#files .file-folder[open]').count(),0);
+ assert.equal(await page.locator('#files .file-path').count(),0);
+ const outputs=page.locator('#files details[data-path="outputs"]');
+ await outputs.locator(':scope > summary').click();
+ assert.equal(await outputs.locator('.file-name').filter({hasText:'article.html'}).isVisible(),true);
+ const article=page.locator('#files .tree-file[data-path="outputs/article.html"]');
+ assert.equal(await article.locator('.file-links a').first().getAttribute('href'),'/api/sessions/chat-preview/file/outputs/article.html');
+ assert.equal(await article.locator('.file-links a').last().getAttribute('href'),'/api/sessions/chat-preview/file/outputs/article.html?download=1');
+ await page.evaluate(()=>{window.keptFolder=document.querySelector('#files details[data-path="outputs"]');renderFiles();});
+ assert.equal(await page.evaluate(()=>window.keptFolder===document.querySelector('#files details[data-path="outputs"]')),true);
+ // A changed server file list rebuilds the tree without closing the open directory.
+ await page.evaluate(()=>{files.push({path:'outputs/new.md',name:'new.md',size:1,url:'/new.md'});renderFiles();});
+ assert.equal(await outputs.getAttribute('open'),'');
+ await page.locator('#filter').fill('NOTES.MD');
+ assert.equal(await page.locator('#files .tree-file').count(),1);
+ assert.equal(await page.locator('#files .file-name').textContent(),'notes.md');
+ assert.equal(await page.locator('#files details[data-path="outputs/research"]').getAttribute('open'),'');
+ await page.locator('#filter').fill('');
+ assert.equal(await outputs.getAttribute('open'),'');
+ assert.equal(await page.locator('#files details[data-path="outputs/research"]').getAttribute('open'),null);
+ await outputs.locator(':scope > summary').click();
+ await page.locator('#filter').fill('outputs/research');
+ assert.equal(await page.locator('#files .tree-file').count(),1);
+ await page.locator('#filter').fill('');assert.equal(await outputs.getAttribute('open'),null);
+ await page.locator('#filter').fill('article.md');
+ assert.equal(await page.locator('#files .tree-file').count(),2);
+ await page.locator('#filter').fill('not-a-real-file');assert.equal(await page.locator('#files .empty').textContent(),'没有匹配的文件');
+ await page.locator('#filter').fill('');await outputs.locator(':scope > summary').click();
+ assert.equal(await page.locator('#files img').count(),0);
+ assert((await page.locator('#files').textContent()).includes('<img onerror=bad>.md'));
+ await page.evaluate(()=>{files=files.filter(f=>!f.name.includes('<'));renderFiles();});
+ await page.evaluate(()=>{document.activeElement?.blur();window.scrollTo(0,0);});
+ await page.screenshot({path:root+'/.evaluation/file-tree-preview.png',fullPage:true});
+ await page.evaluate(()=>{const previous=session;session='chat-another';renderFiles();session=previous;renderFiles();});
+ assert.equal(await page.locator('#files .file-folder[open]').count(),0);
  // Tables render as native HTML and all model-supplied HTML stays inert.
  await page.evaluate(()=>{const t=document.createElement('div');t.id='test-render';document.body.append(t);ChatMarkdown.render(t,'### Test\n\n| File | State |\n| --- | --- |\n| `a.md` | **Ready** |\n\n<script>window.PWNED=1</script>\n\n[x](javascript:alert(1))\n\n```html\n<img src=x onerror="window.PWNED=2">\n```');});
  assert.equal(await page.locator('#test-render table tbody tr').count(),1);
@@ -49,5 +206,5 @@ try {
  await page.setViewportSize({width:390,height:844});
  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
  assert.deepEqual(errors,[]);
- console.log('PASS: Markdown, tables, inert HTML/URLs, stream dedup, details, warnings, themes, mobile.');
+ console.log('PASS: daily-only UI, archive labels, elapsed time, one-prompt drafting/atomic fill/failures/confirmation/locking, file tree/collapse/search/polling/view/download, custom roles, templates/reload/immutable edits, input validation, session roster, Markdown, tables, inert HTML/URLs, stream dedup, details, warnings, themes, mobile.');
 } finally {await browser.close();}

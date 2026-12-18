@@ -1,9 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mid Test · 任务工作台</title><link rel="stylesheet" href="/style.css"></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>多 Agent · 任务工作台</title><link rel="stylesheet" href="/style.css"></head>
 <body>
 <aside class="sidebar">
-  <a class="brand" href="/">M<span>Mid Test<small>多 Agent 任务工作台</small></span></a>
+  <a class="brand" href="/">M<span>Agent Workspace<small>多 Agent 任务工作台</small></span></a>
   <button id="new" class="secondary">＋ 新建会话</button>
   <h2>最近会话</h2><nav id="history" aria-label="历史会话"></nav>
   <div class="sidebar-note">本机运行 · 文件保存在本地<br>刷新页面可重新连接会话</div>
@@ -11,15 +11,24 @@
 <main>
   <header><div><span class="eyebrow">WORKSPACE</span><h1 id="title">和你的团队一起完成任务</h1></div><span id="status" role="status">准备就绪</span></header>
   <section id="setup" class="setup">
-    <div class="intro"><span class="tag">从对话到交付</span><h2>说出任务，<br>让团队开始协作。</h2><p>选择 Mid Test 场景，发送任务。实时查看回复，在这里回答追问，直接打开最终文件。</p></div>
-    <div class="config"><label>团队场景<select id="scenario"></select></label><label>起始任务<select id="task"></select></label><label>运行方式<select id="mode"><option value="live">真实模型 · Docker 沙箱</option><option value="offline">离线演示 · 不调用模型 API</option></select></label><label>单次任务共享调用额度<input id="goal-calls" type="number" min="2" max="1000" value="160"></label><label>每个 Agent 的调用额度<input id="agent-steps" type="number" min="2" max="300" value="60"></label><label class="check"><input type="checkbox" id="network">允许搜索与网页抓取</label><p class="muted">默认额外预留两轮自动补做，每轮最多20次调用；最终空回复最多补答1次。同一条任务内自动完成收尾。真实运行读取项目 .env，需要 Docker 和已有沙箱镜像。留空发送框即可执行所选任务。</p></div>
+    <div class="intro"><span class="tag">从对话到交付</span><h2>选好团队，<br>说出你要完成的事。</h2><p>团队决定谁来做，任务决定做什么。使用预设角色，或定义自己的四人团队。</p></div>
+    <div class="config">
+      <div id="daily-panel"><label>选择团队<select id="team"></select></label>
+        <div id="custom-editor" hidden><div class="team-generator"><label for="team-request">一句话描述你需要的团队</label><textarea id="team-request" rows="3" placeholder="例如：组建四人旅行团队，分别负责统筹、交通、住宿和预算。"></textarea><button id="generate-team" type="button" class="secondary">生成四个角色</button><p class="muted">会调用模型生成角色草稿，请检查后再开始任务。也可以直接手动填写下方角色。</p><p id="draft-status" role="status" aria-live="polite" hidden></p></div><label>团队名称（可选）<input id="team-name" type="text" placeholder="例如：旅行规划团队"></label><p class="muted">四名成员，第一个负责分工与最终交付。角色文字不会改变工具或审批权限。</p><div id="role-cards" class="role-grid"></div><button id="save-team" type="button" class="secondary">保存团队模板</button></div>
+        <details id="team-preview"><summary>查看团队角色</summary><div class="role-preview"></div></details>
+        <p class="muted memory-note">日常任务按会话隔离记忆，跨会话经验复用暂未启用。</p>
+      </div>
+      <details id="acceptance-settings"><summary>验收要求（选填，每行一项）</summary><label class="sr-only" for="acceptance">验收要求</label><textarea id="acceptance" rows="3" placeholder="例如：提供逐日行程，说明预算与交通依据"></textarea><p class="muted">未填写时内容验收为「未评定」，执行完成不等于验收通过。</p></details>
+      <details id="advanced"><summary>高级设置 · 真实模型 / Docker</summary><div class="advanced-grid"><label>运行方式<select id="mode"><option value="live">真实模型 · Docker 沙箱</option><option value="offline">离线演示 · 仅内置流程</option></select></label><label>单次任务共享调用额度<input id="goal-calls" type="number" min="2" max="1000" value="160"></label><label>每个 Agent 的调用额度<input id="agent-steps" type="number" min="2" max="300" value="60"></label><label class="check"><input type="checkbox" id="network">允许联网研究</label></div><p class="muted">关闭联网时无法核实实时资料。调用次数不是 Token 或费用上限。离线演示仅执行内置读写任务，不会完成输入的任务，也不支持自定义团队。</p></details>
+    </div>
   </section>
+  <details id="session-team" hidden><summary>查看本次团队</summary><div class="role-preview"></div><p class="muted"></p></details>
   <section id="messages" aria-label="聊天记录" aria-live="polite"></section>
   <div id="notice" role="alert" hidden></div>
   <div id="question" hidden></div>
-  <form id="composer"><label class="sr-only" for="input">任务或回复内容</label><textarea id="input" rows="3" placeholder="输入你的任务，或留空开始所选 Mid Test…"></textarea><div class="compose-bar"><span id="hint">Enter 发送 · Shift + Enter 换行</span><div><button type="button" id="finish" class="secondary" hidden>结束会话</button><button id="send" type="submit">开始任务</button></div></div></form>
+  <form id="composer"><label class="sr-only" for="input">任务或回复内容</label><textarea id="input" rows="3" placeholder="输入要完成的任务…"></textarea><div class="compose-bar"><span id="hint">Enter 发送 · Shift + Enter 换行</span><div><button type="button" id="finish" class="secondary" title="关闭团队执行进程并生成报告，之后仍可回看记录和下载文件" hidden>归档会话</button><button id="send" type="submit">开始任务</button></div></div></form>
 </main>
-<aside class="results"><div class="result-heading"><h2>交付文件</h2><span id="file-count">0</span></div><p class="muted">每项任务保存后自动出现。HTML 可直接预览，所有文件均可下载。</p><input id="filter" type="search" placeholder="搜索文件名…" aria-label="搜索交付文件"><div id="files"><div class="empty">文件将在这里汇集<br><small>无需再去本地目录逐个查找</small></div></div><details><summary>执行动态</summary><div id="activity" role="log"></div></details></aside>
+<aside class="results"><div class="result-heading"><h2>交付文件</h2><span id="file-count">0</span></div><p class="muted">展开目录查看文件，点击名称预览，或选择下载。</p><input id="filter" type="search" placeholder="搜索文件或目录…" aria-label="搜索交付文件或目录"><div id="files" aria-label="交付文件目录"><div class="empty">文件将在这里汇集<br><small>无需再去本地目录逐个查找</small></div></div><details><summary>执行动态</summary><div id="activity" role="log"></div></details></aside>
 <script src="/markdown.js" defer></script>
 <script src="/app.js" defer></script>
 </body></html>
