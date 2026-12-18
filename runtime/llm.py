@@ -14,9 +14,10 @@ from .events import log_event
 from .schema import LLMResponse
 
 # Retry rate limits, transient server errors and failed connections with backoff. A request
-# that stalls or is dropped before any reply gets one more try here, and chat() asks once
-# more when a reply breaks off midway.
-_retry = Retry(total=3, read=1, backoff_factor=2, allowed_methods=["POST"],
+# that stalls is not retried here: chat() asks once more when a reply breaks off midway, and
+# the caller decides whether there is still time to wait and ask again (see exc.transient).
+# Stacked read retries could otherwise hold one call for several timeouts.
+_retry = Retry(total=3, read=0, backoff_factor=2, allowed_methods=["POST"],
                status_forcelist=[429, 500, 502, 503])
 _session = requests.Session()
 _session.trust_env = config.LLM_TRUST_ENV
@@ -96,9 +97,16 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
         cached = usage.get("cached_tokens")
     if cached is None:
         cached = usage.get("prompt_cache_hit_tokens")
+    completion_details = usage.get("completion_tokens_details")
+    reasoning = completion_details.get("reasoning_tokens") if isinstance(completion_details, dict) else None
+    if reasoning is None:
+        reasoning = usage.get("reasoning_tokens")
     usage = {key: usage.get(key, 0) for key in ("prompt_tokens", "completion_tokens")}
     if type(cached) is int and cached >= 0:  # Missing differs from a reported cache miss.
         usage["cached_tokens"] = cached
+    # Tokens the model spent thinking count toward max_tokens but never show up in the reply.
+    if type(reasoning) is int and reasoning >= 0:
+        usage["reasoning_tokens"] = reasoning
     calls = [
         {"id": call["id"], "name": call["function"]["name"],
          "args": _arguments(call["function"]["arguments"])}

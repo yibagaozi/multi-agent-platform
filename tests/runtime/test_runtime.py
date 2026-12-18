@@ -357,3 +357,24 @@ def test_prompt_cache_usage_reaches_event_and_response(monkeypatch, extra, expec
     if expected is not None:
         usage['cached_tokens'] = expected
     assert event['tokens'] == response.usage == usage
+
+
+@pytest.mark.parametrize('extra, expected', [
+    ({'completion_tokens_details': {'reasoning_tokens': 4}}, 4),
+    ({'completion_tokens_details': {'reasoning_tokens': 0}}, 0),
+    ({'reasoning_tokens': 3}, 3),
+    ({'completion_tokens_details': None}, None),
+    ({'completion_tokens_details': {'reasoning_tokens': -1}}, None),
+])
+def test_reasoning_usage_is_reported_when_the_provider_gives_it(monkeypatch, extra, expected):
+    chunks = json.loads(json.dumps(STREAM))
+    chunks[-1]['usage'].update(extra)
+    fake_stream(monkeypatch, chunks)
+    response = runtime.chat([{'role': 'user', 'content': 'hi'}])
+    event = json.loads(config.EVENT_LOG.read_text().splitlines()[-1])
+    assert response.usage.get('reasoning_tokens') == event['tokens'].get('reasoning_tokens') == expected
+
+
+def test_stalled_request_is_not_retried_by_the_connection_pool():
+    # chat() and its caller decide about asking again; stacked read retries would multiply waits.
+    assert llm._retry.read == 0
