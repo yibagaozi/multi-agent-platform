@@ -207,9 +207,10 @@ def test_roles_delegation_continuity_and_unjudged_goal_use_existing_worker(tmp_p
     runtime = FileRuntime([], tmp_path / 'workspace')
     runtime._scripts = {
         'lead': [delegate(('member1', 'Transport'), ('member2', 'Lodging'), ('member3', 'Budget')),
-                 call('write_file', {'path': 'plan.md', 'content': 'FIRST-PLAN'}), say('Initial plan saved.'),
-                 call('read_file', {'path': 'plan.md'}), say('Follow-up complete.')],
-        **{aid: [say('Research complete.')] for aid in ('member1', 'member2', 'member3')}}
+                 call('write_file', {'path': 'plan.md', 'content': 'FIRST-PLAN'}),
+                 call('finish', {'summary': 'Initial plan saved.', 'artifacts': ['plan.md']}),
+                 call('read_file', {'path': 'plan.md'}), call('finish', {'summary': 'Follow-up complete.'})],
+        **{aid: [call('finish', {'summary': 'Research complete.'})] for aid in ('member1', 'member2', 'member3')}}
     # The fake read supplies only what was actually written in the same local workspace.
     from tests.fakes import ok
     runtime._results['read_file'] = lambda args: ok((tmp_path / 'workspace/lead/workspace' / args['path']).read_text())
