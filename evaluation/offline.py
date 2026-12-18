@@ -16,7 +16,7 @@ class ScriptedRuntime:
     def __getattr__(self, name):
         return getattr(self.runtime, name)
 
-    def chat(self, messages, tools=None, agent_id=None, task_id=None, temperature=0.7):
+    def chat(self, messages, tools=None, agent_id=None, task_id=None, temperature=0.7, max_tokens=None):
         start = time.time()
         with self._lock:
             queue = self.scripts.get(agent_id, [])

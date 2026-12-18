@@ -48,6 +48,7 @@ class RuntimeAPI(Protocol):
         agent_id: str | None = None,
         task_id: str | None = None,
         temperature: float = 0.7,
+        max_tokens: int | None = None,  # None: the runtime's default output cap
     ) -> LLMResponse: ...
 
     # Used by the team layer, not by a single agent.

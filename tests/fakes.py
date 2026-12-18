@@ -59,7 +59,7 @@ class FakeRuntime:
     def list_tools(self):
         return self._tools
 
-    def chat(self, messages, tools=None, agent_id=None, task_id=None, temperature=0.7):
+    def chat(self, messages, tools=None, agent_id=None, task_id=None, temperature=0.7, max_tokens=None):
         self.chat_calls.append({"messages": list(messages), "tools": tools, "task_id": task_id,
                                 "agent_id": agent_id})
         queue = self._scripts.get(agent_id) or self._responses

@@ -318,3 +318,19 @@ def test_interrupted_consolidation_preserves_completed_execution(tmp_path, monke
     assert saved["records"][0]["output"] == "answer"
     assert saved["records"][0]["acceptance_status"] == "unjudged"
     assert saved["records"][0]["consolidation"]["status"] == "pending"
+
+
+def test_judge_asks_for_room_to_think_before_its_json_verdict():
+    from evaluation.judging import review
+    from memory.store import REVIEW_MAX_TOKENS
+    seen = {}
+
+    def chat(messages, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(content='{"criteria":[{"id":"c1","status":"passed","evidence_ids":["trace-1"],'
+                                       '"reason":"shown"}]}')
+
+    verdicts = review([{"id": "c1", "description": "done"}], task="t",
+                      evidence=[{"id": "trace-1", "kind": "trace", "text": "done"}], chat=chat, task_id="t1")
+    assert verdicts[0]["status"] != "error", verdicts
+    assert seen["max_tokens"] == REVIEW_MAX_TOKENS > 8192

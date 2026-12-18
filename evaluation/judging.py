@@ -3,7 +3,7 @@
 import json
 from pathlib import Path, PurePosixPath
 
-from memory.store import parse_json
+from memory.store import REVIEW_MAX_TOKENS, parse_json
 
 
 def aggregate(items: list[dict]) -> str:
@@ -89,7 +89,7 @@ def review(criteria: list[dict], *, task: str, evidence: list[dict], chat,
             )},
             {"role": "user", "content": json.dumps({"task": task, "criteria": criteria,
                                                        "evidence": evidence}, ensure_ascii=False)},
-        ], agent_id="evaluation-judge", task_id=task_id, temperature=0)
+        ], agent_id="evaluation-judge", task_id=task_id, temperature=0, max_tokens=REVIEW_MAX_TOKENS)
         verdicts = parse_json(response.content or "")["criteria"]
         expected = {c["id"] for c in criteria}
         if (not isinstance(verdicts, list) or len(verdicts) != len(expected)

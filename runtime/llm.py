@@ -42,14 +42,14 @@ def _publish_stream(event):
 
 def chat(messages: list[dict], tools: list[dict] | None = None,
          agent_id: str | None = None, task_id: str | None = None,
-         temperature: float = 0.7) -> LLMResponse:
+         temperature: float = 0.7, max_tokens: int | None = None) -> LLMResponse:
     """Send one chat request. Raises if the API stays unreachable."""
     # Streaming keeps a long reply alive, since the timeout only applies between chunks.
     forbidden = {'model', 'messages', 'tools', 'tool_choice', 'temperature', 'max_tokens', 'stream', 'stream_options'}
     if not isinstance(config.LLM_EXTRA_BODY, dict) or forbidden & config.LLM_EXTRA_BODY.keys():
         raise ValueError('LLM_EXTRA_BODY must be an object and cannot override model, conversation, tools or execution controls')
     body = {**config.LLM_EXTRA_BODY, "model": config.LLM_MODEL, "messages": messages, "temperature": temperature,
-            "max_tokens": config.LLM_MAX_TOKENS, "stream": True,
+            "max_tokens": max_tokens or config.LLM_MAX_TOKENS, "stream": True,
             "stream_options": {"include_usage": True}}
     if tools:
         # Send only the standard fields and leave out the critical flag.

@@ -5,10 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Judge and consolidation calls read long evidence; on reasoning models they can spend the agents'
+# 8k output cap thinking and return no JSON at all (finish_reason=length).
+REVIEW_MAX_TOKENS = int(os.getenv("LLM_REVIEW_MAX_TOKENS", "32768"))
 
 
 def identifier(value: str) -> str:
@@ -152,7 +157,7 @@ class MemoryStore:
                     "Return an empty lessons list if nothing is supported. At most 5 lessons."
                 )},
                 {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
-            ], agent_id="memory-consolidator", task_id=task_id, temperature=0)
+            ], agent_id="memory-consolidator", task_id=task_id, temperature=0, max_tokens=REVIEW_MAX_TOKENS)
             payload = parse_json(response.content or "")
             lessons = payload["lessons"]
             if not isinstance(lessons, list) or len(lessons) > 5:
