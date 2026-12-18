@@ -17,6 +17,11 @@ short check/limitation note. Use Markdown bold and short bullets. Put detailed a
 deliverable files. Never claim unrun checks or omit material failed checks.
 '''
 
+_LEGACY_SPEC_KEYS = frozenset({
+    'final_response_retries', 'context_mode', 'max_repeat_successes', 'tool_result_chars',
+})
+_LEGACY_POLICY_KEYS = frozenset({'final_response_calls'})
+
 
 def apply_profile(suite, profile='standard', network=None):
     result = copy.deepcopy(suite)
@@ -26,14 +31,14 @@ def apply_profile(suite, profile='standard', network=None):
         if scene['network'] not in {'on', 'off'}:
             raise ValueError('network must be on or off')
         settings = scene.setdefault('spec_overrides', {})
-        settings.pop('final_response_retries', None)
-        for name, value in {'finalize_steps': 4, 'context_chars': 80000 if profile == 'standard' else 16000,
-                            'context_mode': 'lazy' if profile == 'standard' else 'excerpt',
-                            'completion': 'finish',
-                            'tool_result_chars': 1000, 'defer_cleanup': True}.items():
+        for key in _LEGACY_SPEC_KEYS:
+            settings.pop(key, None)
+        for name, value in {'finalize_steps': 4, 'context_chars': 80000 if profile == 'standard' else 24000,
+                            'completion': 'finish', 'defer_cleanup': True}.items():
             settings.setdefault(name, value)
         policy = scene.setdefault('goal_policy', {})
-        policy.pop('final_response_calls', None)
+        for key in _LEGACY_POLICY_KEYS:
+            policy.pop(key, None)
         policy.setdefault('max_model_calls', 160)
         policy.setdefault('recovery_rounds', 2)
         policy.setdefault('recovery_calls', 20)

@@ -3,20 +3,128 @@
 Run with python -m evaluation.context_replay <run_dir> ...
 Keep the actual tool outputs, control messages and attempt boundaries fixed. This
 measures what the model could see, not how it would have acted in another run.
+
+Historical strategies (S16, S80, S80L) are kept here as replay-only reimplementations
+so the shipped orchestrator only carries the lazy progressive compaction strategy (S80P).
 """
 import argparse
+import copy
 import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from math import ceil
 from pathlib import Path
 
-from orchestrator.agent import READ_TOOLS, STALLED_NOTICE, WORKSPACE_MUTATORS, _evidence_detail, _norm_path, read_range
-from orchestrator.context import merge_user_messages, _select_turns, compact_messages, handoff_chars, message_size
+from orchestrator.agent import _evidence_detail, _norm_path
+from orchestrator.context import (
+    _compact_arguments,
+    _excerpt,
+    _select_turns,
+    compact_messages,
+    merge_user_messages,
+    message_size,
+)
 
 STRATEGIES = {'S16': (16000, 'excerpt'), 'S80': (80000, 'excerpt'),
               'S80L': (80000, 'evict'), 'S80P': (80000, 'lazy')}
 WARNING = 'No visible deliverable files changed'
+
+# Historical replay-only constants (removed from shipped orchestrator in Stage 5).
+_READ_TOOLS = frozenset({'read_file', 'read_evidence'})
+_WORKSPACE_MUTATORS = frozenset({
+    'write_file', 'update_file', 'run_python', 'run_tests', 'git_merge', 'git_sync', 'delete_file',
+})
+_STALLED_NOTICE = (
+    "Execution control: repeated page scan detected. Read only unseen ranges. Delegate now if "
+    "appropriate and available, otherwise apply the requested change using a small "
+    "script or a targeted edit. For analysis, summarize evidence already collected."
+)
+
+
+def _read_range(name, args):
+    if name == 'read_file':
+        line = args.get('start_line')
+        if line is None or (type(line) is int and line < 1):
+            line = 1
+        return name, _norm_path(args.get('path')), str(line)
+    return name, str(args.get('id')), str(args.get('offset', 0))
+
+
+def _handoff_chars(messages, first_new, context_chars, lazy):
+    """Historical helper for replaying legacy final_response_retry traces."""
+    allowance = 6000
+    if lazy:
+        allowance += sum(message_size(messages[i]) for i in {0, first_new, len(messages) - 1})
+    return min(context_chars or 6000, allowance)
+
+
+def _intact_tool_indices(raw, view):
+    """Recover original indices of intact tool messages in `view` (preserves order)."""
+    intact = set()
+    cursor = 0
+    for message in view:
+        if message.get('role') != 'tool':
+            continue
+        call_id = message.get('tool_call_id')
+        while cursor < len(raw):
+            if raw[cursor].get('role') == 'tool' and raw[cursor].get('tool_call_id') == call_id:
+                if message.get('content') == raw[cursor].get('content'):
+                    intact.add(cursor)
+                cursor += 1
+                break
+            cursor += 1
+    return intact
+
+
+def _replay_excerpt_compact(messages, first_new, references, evidence, *, max_chars, result_chars,
+                            priority=(), page_chars=None):
+    """Historical excerpt-mode compaction (S16/S80), kept only for offline trace replay."""
+    result = copy.deepcopy(messages)
+    fresh = set()
+    available = max_chars // 2 if page_chars is None else page_chars
+    last = len(result) - 1
+    while last >= 0 and result[last].get('role') == 'tool':
+        last -= 1
+    if last >= 0:
+        reads = {c.get('id'): c['function']['name'] for c in result[last].get('tool_calls', [])
+                 if c.get('function', {}).get('name') in {'read_file', 'read_evidence'}}
+        indices = sorted(range(len(result) - 1, last, -1), key=lambda i: i not in priority)
+        for i in indices:
+            tool = reads.get(result[i].get('tool_call_id'))
+            size = len(str(result[i].get('content', '')))
+            if tool == 'read_evidence':
+                size = min(size, page_chars if page_chars is not None else max_chars // 2)
+            if tool and i in references and size <= available:
+                fresh.add(i)
+                available -= size
+    names = {}
+    for index, message in enumerate(result):
+        if message.get('role') == 'assistant':
+            names = {}
+            for call in message.get('tool_calls', []):
+                function = call.get('function', {})
+                names[call.get('id')] = function.get('name')
+                _compact_arguments(
+                    function,
+                    min(max(3000, max_chars // 4), max(800, max_chars // 2))
+                    if (index == last and max_chars) else (max(3000, max_chars // 4) if index == last else 800),
+                )
+        if message.get('role') != 'tool' or index in fresh:
+            continue
+        if index >= first_new and names.get(message.get('tool_call_id')) == 'ask_human':
+            continue
+        content = str(message.get('content', ''))
+        if len(content) > result_chars:
+            message['content'] = _excerpt(content, max(200, result_chars), references.get(index),
+                                          names.get(message.get('tool_call_id')))
+    selected = dict(enumerate(result))
+    note = None
+    if max_chars and sum(map(message_size, result)) > max_chars:
+        selected, note = _select_turns(result, first_new, evidence, max_chars)
+    ordered = [m for _, m in sorted(selected.items())]
+    if note and len(selected) < len(result):
+        ordered.insert(1, note)
+    return ordered
 
 
 def pairing_errors(messages):
@@ -86,8 +194,8 @@ class Attempt:
         # Delay indexing the whole batch until the next request. Two identical
         # calls in a single batch cannot have seen one another's output.
         self.pending.append(event)
-        if event['ok'] and event['name'] in READ_TOOLS:
-            original = (read_range(event['name'], event['args']), event['message']['content'])
+        if event['ok'] and event['name'] in _READ_TOOLS:
+            original = (_read_range(event['name'], event['args']), event['message']['content'])
             for key, previous in [('reads', self.pages.get(read_key(event))), ('range', self.ranges.get(original))]:
                 if previous:
                     for name, metric in stats.items():
@@ -102,7 +210,7 @@ class Attempt:
         if len(added) != len(self.pending):
             raise ValueError(f"Missing tool observations in attempt {event['attempt_id']}")
         previous_reads = self.reads.copy()
-        read_turn = any(tool['name'] in READ_TOOLS for tool in self.pending)
+        read_turn = any(tool['name'] in _READ_TOOLS for tool in self.pending)
         for i, tool in zip(added, self.pending):
             message = raw[i]
             if message != tool['message']:
@@ -116,13 +224,13 @@ class Attempt:
                 if eid:
                     self.refs[i] = eid
                     self.evidence[eid] = dict(name=name, ok=ok, detail=_evidence_detail(name, args))
-            if ok and name in WORKSPACE_MUTATORS:
+            if ok and name in _WORKSPACE_MUTATORS:
                 self.reads.clear()
             if ok and read_key(tool):
                 self.pages[read_key(tool)].add(i)
-            if ok and name in READ_TOOLS:
+            if ok and name in _READ_TOOLS:
                 self.read_count += 1
-                self.reads[i] = read_range(name, args)
+                self.reads[i] = _read_range(name, args)
                 self.ranges[self.reads[i], message['content']].add(i)
             if name == 'delegate':
                 self.notes[message['tool_call_id']] += message['content'].count(WARNING)
@@ -141,8 +249,7 @@ class Attempt:
             abbreviated = {v for k, v in previous_reads.items() if k not in seen}
             abbreviated -= {v for k, v in previous_reads.items() if k in seen}
             priority = {i for i in added if self.reads.get(i) in abbreviated}
-            shown = set()
-            messages = self._view(event, limit, mode, priority, shown, read_turn)
+            messages, shown = self._view(event, limit, mode, priority, read_turn)
             self.shown[label] = shown
             seen.update(shown)
             seen.update(i for i in added if i in self.reads and self.reads[i][0] == 'read_file'
@@ -175,22 +282,22 @@ class Attempt:
                 stats[label].counts[key[0] + '_total'] += 1
                 stats[label].counts[key[0]] += visible
 
-    def _view(self, event, limit, mode, priority, shown, read_turn):
+    def _view(self, event, limit, mode, priority, read_turn):
         raw, actual = event['raw_messages'], event['messages']
         retry = event.get('final_response_retry', False)
         tail = event.get('request_notes', [])
         if 'request_notes' not in event and not retry and actual[-1]['role'] == 'user' and actual[-1] != raw[-1]:
             tail = [actual[-1]]
-            if actual[-2].get('content') == STALLED_NOTICE:
+            if actual[-2].get('content') == _STALLED_NOTICE:
                 tail.insert(0, actual[-2])
-        # The standard loop reserves room even on a read turn that does not
+        # The historical loop reserved room even on a read turn that did not
         # end up needing a warning. Keep the recorded warning decision fixed.
         reserve = sum(map(message_size, tail))
         if (read_turn and self.read_count >= 3 and event.get('tools')
-                and not any(m.get('content') == STALLED_NOTICE for m in tail)):
-            reserve += message_size({'role': 'user', 'content': STALLED_NOTICE})
+                and not any(m.get('content') == _STALLED_NOTICE for m in tail)):
+            reserve += message_size({'role': 'user', 'content': _STALLED_NOTICE})
         extra = message_size(actual[0]) - message_size(raw[0]) + reserve
-        max_chars = handoff_chars(raw, self.first_new, limit, mode == 'lazy') if retry else max(1, limit - extra)
+        max_chars = _handoff_chars(raw, self.first_new, limit, mode == 'lazy') if retry else max(1, limit - extra)
         if mode == 'evict':
             # Freeze the stage-0 eviction-only baseline for comparison.
             selected = dict(enumerate(raw))
@@ -198,23 +305,30 @@ class Attempt:
             if sum(map(message_size, raw)) > max_chars:
                 selected, note = _select_turns(raw, self.first_new, self.evidence, max_chars)
             if sum(map(message_size, selected.values())) <= max_chars:
-                shown.update(i for i, m in selected.items() if m['role'] == 'tool')
+                shown = {i for i, m in selected.items() if m['role'] == 'tool'}
                 messages = [selected[i] for i in sorted(selected)]
                 if note and len(messages) < len(raw):
                     messages.insert(1, note)
                 messages[0] = actual[0]
                 if retry and 'Paths observed in successful writes:' not in raw[-1]['content']:
                     messages[-1] = actual[-1]
-                return merge_user_messages(messages + tail)
-        messages = compact_messages(
-            raw, self.first_new, self.refs, self.evidence, lazy=mode == 'lazy', shown=shown,
-            max_chars=max_chars,
-            result_chars=350 if retry else 1000, priority=priority,
-            page_chars=None if retry else limit // 2)
+                return merge_user_messages(messages + tail), shown
+        if mode == 'lazy':
+            messages = compact_messages(
+                raw, self.first_new, self.refs, self.evidence,
+                max_chars=max_chars, result_chars=350 if retry else 1000,
+            )
+        else:
+            messages = _replay_excerpt_compact(
+                raw, self.first_new, self.refs, self.evidence,
+                max_chars=max_chars, result_chars=350 if retry else 1000,
+                priority=priority, page_chars=None if retry else limit // 2,
+            )
+        shown = _intact_tool_indices(raw, messages)
         messages[0] = actual[0]
         if retry and 'Paths observed in successful writes:' not in raw[-1]['content']:
             messages[-1] = actual[-1]  # older traces added successful writes after compaction
-        return merge_user_messages(messages + tail)
+        return merge_user_messages(messages + tail), shown
 
 
 def replay(run):

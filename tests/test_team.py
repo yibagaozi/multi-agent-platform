@@ -476,22 +476,14 @@ def test_subtask_that_keeps_failing_is_reported_to_the_delegator(tmp_path):
     assert last_message(rt, 3).endswith("dev-1's changes from this task were not saved to its branch.")
 
 
-@pytest.mark.parametrize("stop, kept", [("max_steps", True), ("deadline", True), ("stuck", False),
-                                        ("crash", False), ("llm_error", False)])
+@pytest.mark.parametrize("stop, kept", [("max_steps", True), ("deadline", True), ("unverified_finish", True),
+                                        ("stuck", False), ("crash", False), ("llm_error", False)])
 def test_finished_or_out_of_budget_work_is_saved(stop, kept):
     def result(ok, reason):
         return RunResult(ok, reason, "", 0, 0, {})
 
     assert _keeps_work(result(True, "final_answer"))
     assert _keeps_work(result(False, stop)) == kept
-
-
-@pytest.mark.parametrize("fingerprint, kept", [("read:no_progress", True), ("write:no_progress", True),
-                                               ("run_tests:runtime_error:abcd1234", False), (None, False)])
-def test_loop_stuck_work_is_saved_but_other_stuck_is_not(fingerprint, kept):
-    # Rejected loop calls never ran, so the workspace still holds the last successful edits.
-    res = RunResult(False, "stuck", "", 0, 0, {}, error_fingerprint=fingerprint)
-    assert _keeps_work(res) == kept
 
 
 def test_subtask_out_of_steps_is_saved_and_not_retried(tmp_path):

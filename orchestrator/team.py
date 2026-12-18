@@ -25,11 +25,9 @@ straight to the human.
 
 Code. Every agent's workspace is a clone of the team's git repository (module B), on a branch
 named after the agent; main holds the integrated, tested version, which QA publishes. The
-team does the bookkeeping the model would otherwise forget, through B's own tools. It saves
-an agent's work to its branch (`git_submit`) before the agent delegates and when its task
-ends. A task starts from main (`git_sync`), and a sub-task also from the branch of whoever
-delegated it (`git_merge`): a developer gets the PM's skeleton, and a developer fixing a bug
-gets QA's integrated code and failing test. A sub-task's result says which branch to merge.
+team does the bookkeeping the model would otherwise forget, through B's own tools (see
+`orchestrator/handoff.py`). Goal lifecycle, gap-driven recovery, and delivery assembly live
+in `orchestrator/goals.py`.
 
 Humans are reached through one callback, `human(agent_id, request)`, serialised so parallel
 agents ask one at a time. `auto_human()` answers unattended runs.
@@ -54,25 +52,39 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from .agent import Agent, AgentSpec, HumanRequest, InternalTool, MemoryProvider, RunResult, ToolContext
+from .budget import GoalBudget, GoalPolicy
+from .continuation import is_continue
 from .contracts import RuntimeAPI, ToolResult
+from .delivery import handoff as delivery_handoff, inventory, workspace_digest
+from .goals import (
+    aggregate_goal_result,
+    can_recover,
+    new_goal_record,
+    record_segment,
+    recovery_prompt,
+    verification_context,
+)
+from .handoff import (
+    MERGE,
+    OUT_OF_BUDGET,
+    SUBMIT,
+    SYNC,
+    clip as _clip,
+    commit_message as _commit_message,
+    keeps_work as _keeps_work,
+    save_workspace,
+    subtask_handoff,
+    sync_workspace,
+)
+from .progress import TaskProgress
 from .roles import DEFAULT_TEAM, Role
 from .tracing import TraceCallback, emit
-from .budget import GoalBudget, GoalPolicy
-from .evidence import EvidenceStore
-from .delivery import workspace_digest, inventory, primary_files, handoff as delivery_handoff
-from .progress import TaskProgress
-from .continuation import is_continue
 
 log = logging.getLogger(__name__)
 
 DELEGATE = "delegate"
 ASK_PM = "ask_pm"
-# Module B's tools the team runs on an agent's behalf.
-SYNC, MERGE, SUBMIT = "git_sync", "git_merge", "git_submit"
-# Stop reasons a sub-task is run again for, and those whose unfinished work is still saved.
 RETRYABLE = frozenset({"llm_error"})
-OUT_OF_BUDGET = frozenset({"deadline", "max_steps", "goal_budget", "goal_deadline", "empty_final", "unverified_finish"})
-RECOVERABLE_STUCK = frozenset({"read:no_progress", "write:no_progress"})
 
 HumanHandler = Callable[[str, HumanRequest], dict]  # (agent_id, request) -> {"approved", "answer"}
 Listener = Callable[[str, str], None]  # (speaker, text), for showing the conversation live
@@ -318,16 +330,14 @@ class Team:
         if kind == 'goal':
             with self._lock:
                 if continuation is None:
-                    self._goal_records[task_id] = {'agent_id': agent_id, 'text': text,
-                        'start': start, 'segments': [], 'checks': [], 'result': None,
-                        'participants': {agent_id}, 'evidence': EvidenceStore()}
+                    self._goal_records[task_id] = new_goal_record(agent_id, text, start)
                 goal_data = self._goal_records[task_id]
                 start = goal_data['start']
         elif task_id.split('.')[0] in self._goal_records:
             with self._lock:
                 self._goal_records[task_id.split('.')[0]]['participants'].add(agent_id)
-        emit(self._on_trace, "task_resume" if continuation is not None else "task_start", agent_id, task_id, kind=kind, text=text,
-             parent_task_id=task_id.rsplit(".", 1)[0] if kind == "subtask" else None)
+        emit(self._on_trace, "task_resume" if continuation is not None else "task_start", agent_id, task_id,
+             kind=kind, text=text, parent_task_id=task_id.rsplit(".", 1)[0] if kind == "subtask" else None)
         # A continuation starts its own clock after admission, even if the old deadline expired.
         if not self._claim(agent_id, self._budget(task_id) if continuation is None else None):
             res = RunResult(False, "queue_timeout",
@@ -353,8 +363,8 @@ class Team:
                 if not budget or goal_data['result'].ok or not budget.begin_recovery():
                     raise ValueError('原任务没有剩余补做额度；不会创建新目标或重置预算。请查看现有交付摘要。')
             attempts = 1 + (self.subtask_retries if kind == "subtask" else 0)
-            prompt = (self._recovery_prompt(task_id, continuation) if continuation is not None else
-                      text + self._sync(agent_id, task_id, base))
+            prompt = (recovery_prompt(self._rt, goal_data, task_id, continuation) if continuation is not None else
+                      text + sync_workspace(self._rt, agent_id, task_id, base))
             # Compare this actor's visible files after sync, across all retries
             # and recoveries. Never count the delegator's incoming changes.
             need_digest = bool(budget or member.agent.spec.completion == 'finish')
@@ -366,6 +376,7 @@ class Team:
                 before = goal_data.get('before')
             with self._lock:
                 self._task_before[task_id] = before
+            seg_before = workspace_digest(self._rt, agent_id) if (kind == 'goal' and continuation is not None and budget) else None
             attempt_facts = []
             for _ in range(attempts):
                 res = self._attempt(member, task_id, prompt,
@@ -378,39 +389,30 @@ class Team:
                 prompt = (f"{text}\n\nA previous attempt failed ({res.stop_reason}): {res.output}\n"
                           "Your workspace still holds its files, so continue from them.")
             if kind == 'goal':
-                self._remember_segment(task_id, res)
-                while budget and self._can_recover(goal_data, res) and budget.begin_recovery():
+                seg_after = workspace_digest(self._rt, agent_id) if (continuation is not None and budget) else None
+                record_segment(goal_data, task_id, res, self._on_trace)
+                in_recovery = continuation is not None
+                while (budget
+                       and can_recover(goal_data, res, is_recovery_segment=in_recovery,
+                                       seg_before=seg_before, seg_after=seg_after)
+                       and budget.begin_recovery()):
                     if res.stop_reason != 'stuck':
-                        self._save(agent_id, task_id, 'checkpoint before bounded recovery')
+                        save_workspace(self._rt, agent_id, task_id, 'checkpoint before bounded recovery')
                     emit(self._on_trace, 'goal_recovery', agent_id, task_id,
                          previous_stop_reason=res.stop_reason, error_fingerprint=res.error_fingerprint,
                          budget=budget.snapshot())
-                    res = self._attempt(member, task_id, self._recovery_prompt(task_id),
+                    in_recovery = True
+                    seg_before = workspace_digest(self._rt, agent_id)
+                    res = self._attempt(member, task_id, recovery_prompt(self._rt, goal_data, task_id),
                                         max_steps=budget.policy.recovery_calls)
-                    self._remember_segment(task_id, res)
-                segments = goal_data['segments']
-                attempt_facts = [segment.progress for segment in segments]
-                checks = [check for segment in segments for check in segment.tool_checks]
-                checks += goal_data['checks']
-                res = dataclasses.replace(res, steps=sum(s.steps for s in segments),
-                    duration_ms=sum(s.duration_ms for s in segments),
-                    usage={key: sum(s.usage.get(key, 0) for s in segments)
-                           for key in dict.fromkeys(k for s in segments for k in s.usage)},
-                    new_messages=[m for s in segments for m in s.new_messages], tool_checks=checks,
-                    attempts=[{'stop_reason': s.stop_reason, 'ok': s.ok, 'steps': s.steps,
-                               'active_ms': s.duration_ms, 'output': s.output,
-                               **({'verification': s.verification} if s.verification is not None else {})}
-                              for s in segments])
-                if budget:
-                    observed = inventory(self._rt, goal_data['participants'], agent_id)
-                    delivery, fallback = delivery_handoff(task_id, res, observed)
-                    res = dataclasses.replace(res, delivery=delivery,
-                        output=res.output + '\n\n' + fallback if res.ok else fallback)
+                    seg_after = workspace_digest(self._rt, agent_id)
+                    record_segment(goal_data, task_id, res, self._on_trace)
+                res, attempt_facts = aggregate_goal_result(self._rt, goal_data, task_id, agent_id, res, budget)
             elif task_id.split('.')[0] in self._goal_records:
                 with self._lock:
                     self._goal_records[task_id.split('.')[0]]['checks'].extend(res.tool_checks)
             # Still claimed, so no other task is writing to this workspace while it is saved.
-            saved = self._save(agent_id, task_id, subject or text) if _keeps_work(res) else None
+            saved = save_workspace(self._rt, agent_id, task_id, subject or text) if _keeps_work(res) else None
             progress = TaskProgress.combine(attempt_facts)
             if need_digest and before is not None:
                 progress.compare_workspace(before, workspace_digest(self._rt, agent_id))
@@ -422,9 +424,8 @@ class Team:
                 with self._lock:
                     goal_data['result'] = res
             if kind == "subtask":
-                handoff = self._hand_off(agent_id, res, saved)
-                if budget and (_loop_stuck(res)
-                               or res.stop_reason in {'empty_final', 'max_steps', 'deadline', 'unverified_finish'}):
+                handoff = subtask_handoff(agent_id, res, saved)
+                if budget and res.stop_reason in {'empty_final', 'max_steps', 'deadline', 'unverified_finish'}:
                     budget.note_interruption(agent_id)
                 if budget and progress.changed_paths == [] and progress.deleted_paths == []:
                     handoff += ('\nNo visible deliverable files changed during this assignment. '
@@ -439,64 +440,6 @@ class Team:
             self._release(agent_id)
         return res
 
-    def _can_recover(self, goal_data: dict, res: RunResult) -> bool:
-        if res.ok:
-            return False
-        if res.stop_reason in OUT_OF_BUDGET:
-            return True
-        if not _loop_stuck(res):
-            return False
-        prior_stuck = {
-            s.error_fingerprint for s in goal_data['segments'][:-1]
-            if not s.ok and s.stop_reason == 'stuck' and s.error_fingerprint
-        }
-        return res.error_fingerprint not in prior_stuck
-
-    def _remember_segment(self, task_id, result):
-        self._goal_records[task_id]['segments'].append(result)
-        emit(self._on_trace, 'goal_segment_finish', self._goal_records[task_id]['agent_id'], task_id,
-             ok=result.ok, stop_reason=result.stop_reason, steps=result.steps)
-
-    def _recovery_prompt(self, task_id, instruction=None):
-        original = self._goal_records[task_id]
-        observed = inventory(self._rt, original['participants'], original['agent_id'])
-        selected, count = primary_files(observed['files'], limit=12)
-        files = '\n'.join(f"- {f['agent_id']}/{f['path']}" for f in selected)
-        if count > len(selected):
-            files += f'\n({count - len(selected)} additional unique paths omitted; inspect workspace if needed.)'
-        previous = original['segments'][-1] if original['segments'] else original.get('result')
-        notes = ''
-        if previous:
-            notes = f'Previous stop: {previous.stop_reason}.\n'
-            if previous.stop_reason == 'unverified_finish' and previous.verification:
-                fails = previous.verification.get('hard_fails') or []
-                if fails:
-                    notes += 'Unresolved verification failures: ' + '; '.join(fails) + '.\n'
-            if previous.stop_reason == 'stuck':
-                fp = previous.error_fingerprint or 'unknown'
-                notes += f'Failure fingerprint: {fp}.\n'
-                if fp == 'read:no_progress':
-                    notes += (
-                        'Blocked pattern: repeated reading of already-seen files or evidence pages made no progress. '
-                        'Prioritize integrating saved files, running one focused validation, and delivering.\n'
-                    )
-                elif fp == 'write:no_progress':
-                    notes += (
-                        'Blocked pattern: repeated full-file overwrites of the same path made no progress. '
-                        'Preserve completed files, use targeted update_file only for missing pieces, verify once, and deliver.\n'
-                    )
-            notes += f'Previous handoff: {previous.output[:400]}\n'
-        checks = [c for segment in original['segments'] for c in segment.tool_checks] + original['checks']
-        return (f"Continue the SAME original goal {task_id}.\nOriginal requirements:\n{original['text']}\n\n"
-                f"Actual available workspace files (not proof of acceptance):\n{files or '(none observed)'}\n\n"
-                + notes + f"Recent code/test observations: {[{'tool': c['tool'], 'ok': c['ok'], 'output': c['output'][:160]} for c in checks[-2:]]}\n"
-                + (f"Additional human instruction: {instruction}\n" if instruction else '')
-                + 'This is bounded recovery, not fresh research. Preserve completed files. Merge already '
-                  'saved teammate branches as needed, fill only remaining requirements, run one focused '
-                  'validation, submit/publish internally, then give a short final handoff. Do not delegate, '
-                  'browse, delete, or push remotely. Do not invent verification or requirements. If unable '
-                  'to finish, state exact limitations and actual saved paths.')
-
     def _evidence(self, task_id):
         with self._lock:
             record = self._goal_records.get(task_id.split('.')[0])
@@ -507,11 +450,7 @@ class Team:
         with self._lock:
             before = self._task_before.get(task_id)
             record = self._goal_records.get(root)
-            if record is not None and '.' not in task_id:
-                prior = [s.progress for s in record['segments'] if s.progress is not None]
-            else:
-                prior = []
-        return {'before_digest': before, 'prior_progress': prior, 'unmerged_branches': []}
+            return verification_context(before, record, task_id)
 
     def _can_delegate(self, agent_id: str, task_id: str) -> bool:
         """Whether at least one delegation target could pass depth, cycle and budget checks."""
@@ -587,9 +526,7 @@ class Team:
                              {"prompt_tokens": 0, "completion_tokens": 0})
         if fork is None:
             with self._lock:
-                added = (_trim_stuck_loop(res.new_messages, res.error_fingerprint)
-                         if res.stop_reason == 'stuck' else res.new_messages)
-                member.history = _recent(history + added, self.history_limit)
+                member.history = _recent(history + res.new_messages, self.history_limit)
                 member.history_goal = root
         return res
 
@@ -695,7 +632,7 @@ class Team:
         try:
             # The teammates start from the team repository, so whatever the delegator has
             # written so far must be on its branch before they do.
-            saved = self._save(ctx.agent_id, ctx.task_id, f"hand off to {', '.join(names)}")
+            saved = save_workspace(self._rt, ctx.agent_id, ctx.task_id, f"hand off to {', '.join(names)}")
             if not saved.ok:
                 parts.append(f"Your work could not be saved to your branch before they started, so "
                              f"they could not merge it ({saved.error_type}): {saved.output}")
@@ -742,53 +679,6 @@ class Team:
         all_ok = all(res.ok for _, _, res in results)
         return ToolResult(all_ok, "\n\n---\n\n".join(parts), None if all_ok else "runtime_error",
                           max(res.duration_ms for _, _, res in results))
-
-    # --- the team repository --------------------------------------------------------------
-
-    def _sync(self, agent_id: str, task_id: str, base: str | None) -> str:
-        """Bring main, then `base`'s branch, into the agent's branch.
-
-        Returns a note for the agent's brief about whatever could not be brought in. B undoes
-        a merge that conflicts, so the workspace is still the agent's own work either way.
-        """
-        notes = []
-        res = self._git(agent_id, task_id, SYNC, {})
-        if not res.ok:
-            notes.append(f"main could not be brought into your branch ({res.error_type}): {res.output}")
-        if base is not None:
-            res = self._git(agent_id, task_id, MERGE, {"branch": base})
-            if not res.ok:
-                notes.append(f"{base}'s branch could not be merged into yours ({res.error_type}): {res.output}")
-        return "".join(f"\n\nNote: {note}" for note in notes)
-
-    def _hand_off(self, agent_id: str, res: RunResult, saved: ToolResult | None) -> str:
-        """Describe the final branch save for whoever delegated this work."""
-        if saved is None:
-            return f"\n\n{agent_id}'s changes from this task were not saved to its branch."
-        if not saved.ok:
-            return (f"\n\n{agent_id}'s work could not be saved to the team repository "
-                    f"({saved.error_type}): {saved.output}")
-        if not res.ok:
-            reason = (f"ran out of {'time' if res.stop_reason == 'deadline' else 'steps'} before finishing"
-                      if res.stop_reason in {'max_steps', 'deadline'} else
-                      f'stopped before final delivery ({res.stop_reason})')
-            return (f"\n\n{agent_id} {reason}. "
-                    f"Its saved work is on its branch; check it before "
-                    f'git_merge(branch="{agent_id}").')
-        return (f"\n\n{agent_id}'s work is on its branch of the team repository; "
-                f'git_merge(branch="{agent_id}") brings it in.')
-
-    def _save(self, agent_id: str, task_id: str, subject: str) -> ToolResult:
-        """Commit everything in the agent's workspace and push it to the agent's branch."""
-        return self._git(agent_id, task_id, SUBMIT, {"message": _commit_message(task_id, subject)})
-
-    def _git(self, agent_id: str, task_id: str, name: str, args: dict) -> ToolResult:
-        # Run through execute_tool like any tool call, so the event log shows it under the task.
-        try:
-            return self._rt.execute_tool(agent_id, task_id, name, args)
-        except Exception as exc:  # the contract says execute_tool never raises; guard anyway
-            log.exception("%s for %s raised", name, agent_id)
-            return ToolResult(False, f"{name} raised {exc!r}", "internal_error", 0)
 
     # --- escalation -----------------------------------------------------------------------
 
@@ -967,72 +857,6 @@ def _recent(messages: list[dict], limit: int) -> list[dict]:
         if message.get("role") == "assistant":  # its tool replies come after it, so none is orphaned
             return [brief, *steps[i:]]
     return [brief]
-
-
-def _trim_stuck_loop(messages: list[dict], fingerprint: str | None) -> list[dict]:
-    """Drop trailing repeated-loop batches from history before recovery, preserving earlier work."""
-    if fingerprint not in RECOVERABLE_STUCK or len(messages) <= 1:
-        return list(messages)
-    blocks: list[list[dict]] = []
-    for msg in messages[1:]:
-        if msg.get("role") != "tool" or not blocks:
-            blocks.append([])
-        blocks[-1].append(msg)
-    error_prefixes = ("[no_progress]", "[research_budget]", "[invalid_args]", "[network_error]")
-    while blocks:
-        block = blocks[-1]
-        head = block[0]
-        if head.get("role") == "user" and str(head.get("content", "")).startswith("Execution control:"):
-            blocks.pop()
-            continue
-        if head.get("role") == "assistant" and head.get("tool_calls"):
-            names = {c.get("id"): c.get("function", {}).get("name") for c in head["tool_calls"]}
-            replies = block[1:]
-            if fingerprint == "read:no_progress":
-                productive = any(
-                    names.get(m.get("tool_call_id")) not in {"read_file", "read_evidence", "list_dir"}
-                    and not str(m.get("content", "")).startswith(error_prefixes)
-                    for m in replies
-                )
-                if not productive:
-                    blocks.pop()
-                    continue
-            elif fingerprint == "write:no_progress":
-                has_reject = any(str(m.get("content", "")).startswith("[no_progress]") for m in replies)
-                only_loop = all(names.get(m.get("tool_call_id")) in {"write_file", "list_dir"} for m in replies)
-                if only_loop and (has_reject or all(names.get(m.get("tool_call_id")) == "list_dir" for m in replies)):
-                    blocks.pop()
-                    continue
-        break
-    return [messages[0], *(m for b in blocks for m in b)]
-
-
-def _keeps_work(res: RunResult) -> bool:
-    """Whether a task's changes go onto the agent's branch when the task ends.
-
-    Finished work is saved. So is work that ran out of time or steps: it is usually most of
-    the task, and the delegator is told it is unfinished. So is a run stopped for looping
-    (re-reading or re-writing): the rejected calls never ran, so the workspace holds its last
-    successful edits. A crashed, failed or otherwise stuck run is not saved, so nobody merges
-    a broken attempt. The retries inside one task need no save: they run in the same
-    workspace. Changes left unsaved stay in the workspace and go out with the agent's next
-    saved task.
-    """
-    return res.ok or res.stop_reason in OUT_OF_BUDGET or _loop_stuck(res)
-
-
-def _loop_stuck(res: RunResult) -> bool:
-    return res.stop_reason == 'stuck' and res.error_fingerprint in RECOVERABLE_STUCK
-
-
-def _commit_message(task_id: str, subject: str) -> str:
-    """One line for the team repository's log, e.g. `t-1.2: Write textstats/words.py ...`."""
-    first = next((line.strip() for line in subject.splitlines() if line.strip()), "work")
-    return _clip(f"{task_id}: {first}", 72)
-
-
-def _clip(text: str, limit: int = 500) -> str:
-    return text if len(text) <= limit else text[:limit] + "…"
 
 
 def _fail(kind: str, message: str) -> ToolResult:

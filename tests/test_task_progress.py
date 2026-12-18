@@ -63,7 +63,7 @@ def test_parallel_facts_precede_worker_claims_even_in_an_excerpt(tmp_path):
                               'update_file': fail('invalid_args', 'Snippet not found\n' * 200),
                               'git_submit': fail('runtime_error', 'cannot save')})
     result = Team(runtime, goal_policy=GoalPolicy(), on_trace=traces.append,
-                  spec_overrides={'context_chars': 16000, 'tool_result_chars': 300}).assign('update')
+                  spec_overrides={'context_chars': 16000}).assign('update')
     assert result.ok and not result.progress.branch_saved
     assert result.progress.branch_error == 'cannot save'
     assert result.progress.failed_edits == 0  # independent of workers

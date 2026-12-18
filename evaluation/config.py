@@ -2,9 +2,27 @@
 
 import copy
 import json
+import logging
 from pathlib import Path
 
 from memory.store import identifier
+from orchestrator.agent import AgentSpec
+from orchestrator.budget import GoalPolicy
+
+log = logging.getLogger(__name__)
+_SPEC_FIELDS = frozenset(AgentSpec.__dataclass_fields__) - {'agent_id', 'system_prompt'}
+_POLICY_FIELDS = frozenset(GoalPolicy.__dataclass_fields__)
+_WARNED_LEGACY_KEYS: set[tuple[str, str]] = set()
+
+
+def _strip_unknown_keys(section: str, cfg: dict, allowed: frozenset[str]) -> None:
+    for key in list(cfg):
+        if key not in allowed:
+            cfg.pop(key)
+            tag = (section, key)
+            if tag not in _WARNED_LEGACY_KEYS:
+                _WARNED_LEGACY_KEYS.add(tag)
+                log.warning("Ignoring unknown or legacy %s key: %s", section, key)
 
 
 def validate_suite(data: dict) -> dict:
@@ -88,30 +106,19 @@ def validate_suite(data: dict) -> dict:
         settings = scene['spec_overrides']
         if not isinstance(settings, dict):
             raise ValueError('spec_overrides must be an object')
-        if settings.get('context_mode', 'excerpt') not in ('excerpt', 'lazy'):
-            raise ValueError('Invalid AgentSpec setting: context_mode')
+        _strip_unknown_keys('spec_overrides', settings, _SPEC_FIELDS)
         if settings.get('completion', 'text') not in ('text', 'finish'):
             raise ValueError('Invalid AgentSpec setting: completion')
-        for key in ('max_steps', 'finalize_steps', 'context_chars', 'tool_result_chars'):
+        for key in ('max_steps', 'finalize_steps', 'context_chars'):
             if key in settings and (isinstance(settings[key], bool) or not isinstance(settings[key], int)
-                                    or settings[key] < (1 if key in {'max_steps', 'tool_result_chars'} else 0)):
+                                    or settings[key] < (1 if key == 'max_steps' else 0)):
                 raise ValueError('Invalid AgentSpec setting: ' + key)
-        # Accept and ignore removed legacy supplementary-response retry key for suite compatibility.
-        if 'final_response_retries' in settings:
-            val = settings.pop('final_response_retries')
-            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-                raise ValueError('Invalid AgentSpec setting: final_response_retries')
         if 'goal_policy' in scene:
-            from orchestrator.budget import GoalPolicy
             if not isinstance(scene['goal_policy'], dict):
                 raise ValueError('goal_policy must be an object')
-            # Accept and ignore removed legacy final_response_calls key for suite compatibility.
             policy_cfg = dict(scene['goal_policy'])
-            if 'final_response_calls' in policy_cfg:
-                val = policy_cfg.pop('final_response_calls')
-                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-                    raise ValueError('final_response_calls must be a nonnegative integer')
-                scene['goal_policy'] = policy_cfg
+            _strip_unknown_keys('goal_policy', policy_cfg, _POLICY_FIELDS)
+            scene['goal_policy'] = policy_cfg
             GoalPolicy(**policy_cfg)
         if scene.get('network', 'on') not in {'on', 'off'}:
             raise ValueError('network must be on or off')

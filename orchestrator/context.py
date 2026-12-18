@@ -1,9 +1,11 @@
-"""Bound model context while retaining raw conversation and retrievable tool evidence."""
+"""Bound model context lazily while retaining raw conversation and retrievable tool evidence."""
 import copy
 import hashlib
 import json
 
 from .evidence import recent_evidence
+
+DEFAULT_RESULT_EXCERPT_CHARS = 1000
 
 
 def message_size(message):
@@ -20,14 +22,6 @@ def merge_user_messages(messages):
         else:
             merged.append(message)
     return merged
-
-
-def handoff_chars(messages, first_new, context_chars, lazy):
-    """Keep a short history allowance even when the task alone exceeds 6k."""
-    allowance = 6000
-    if lazy:
-        allowance += sum(message_size(messages[i]) for i in {0, first_new, len(messages) - 1})
-    return min(context_chars or 6000, allowance)
 
 
 def _compact_arguments(function, limit):
@@ -52,33 +46,25 @@ def _compact_arguments(function, limit):
             function['arguments'] = json.dumps(args, ensure_ascii=False)
 
 
-def compact_messages(messages, first_new, references, evidence, *, max_chars, result_chars,
-                     shown=None, priority=(), page_chars=None, lazy=False):
-    """Update shown with original indices of ALL intact tool replies in the view.
+def compact_messages(messages, first_new, references, evidence, *, max_chars,
+                     result_chars=DEFAULT_RESULT_EXCERPT_CHARS):
+    """Lazy progressive compaction: keep turns intact until the window overflows.
 
-    Lazy mode ignores priority/page_chars. It shortens older turns on demand,
-    then evicts whole turns. Only an oversized pinned batch needs a final trim.
-    The task, human answers, facts and call pairing take precedence over size.
+    When total serialized size exceeds `max_chars`, shorten older turns first,
+    then evict whole turns while preserving task brief, ask_human answers,
+    delegation [facts] headers, latest failed edits, and call/reply pairing.
+    Only an oversized pinned batch needs a final water-fill trim.
     """
     result = copy.deepcopy(messages)
-    if not lazy:
-        _abbreviate(result, first_new, references, max_chars, result_chars, priority, page_chars)
     selected = dict(enumerate(result))
     note = None
     facts = {}
     if max_chars and sum(map(message_size, result)) > max_chars:
-        if lazy:
-            _progressive(result, first_new, references, max_chars, result_chars)
-        if not lazy or sum(map(message_size, result)) > max_chars:
-            important = []
-            if lazy:
-                facts, important = _priorities(messages, first_new, references, evidence)
+        _progressive(result, first_new, references, max_chars, result_chars)
+        if sum(map(message_size, result)) > max_chars:
+            facts, important = _priorities(messages, first_new, references, evidence)
             selected, note = _select_turns(result, first_new, evidence, max_chars, important, facts)
-            if lazy:
-                _fit_batch(selected, references, max_chars, facts)
-    if shown is not None:
-        shown.update(i for i, m in selected.items()
-                     if m.get('role') == 'tool' and m.get('content') == messages[i].get('content'))
+            _fit_batch(selected, references, max_chars, facts)
     ordered = [m for _, m in sorted(selected.items())]
     if note and len(selected) < len(result):
         ordered.insert(1, note)
@@ -219,47 +205,6 @@ def _fit_batch(selected, refs, max_chars, facts):
         if message_size(excerpt) < size:
             message['content'] = excerpt
         available -= message_size(message['content'])
-
-
-def _abbreviate(result, first_new, references, max_chars, result_chars, priority, page_chars):
-    fresh = set()
-    available = max_chars // 2 if page_chars is None else page_chars
-    last = len(result) - 1
-    while last >= 0 and result[last].get('role') == 'tool':
-        last -= 1
-    if last >= 0:
-        reads = {c.get('id'): c['function']['name'] for c in result[last].get('tool_calls', [])
-                 if c.get('function', {}).get('name') in {'read_file', 'read_evidence'}}
-        # A retry of a previously abbreviated page gets first choice in this batch.
-        indices = sorted(range(len(result) - 1, last, -1), key=lambda i: i not in priority)
-        for i in indices:
-            tool = reads.get(result[i].get('tool_call_id'))
-            size = len(str(result[i].get('content', '')))
-            if tool == 'read_evidence':
-                size = min(size, page_chars if page_chars is not None else max_chars // 2)
-            if tool and i in references and size <= available:
-                fresh.add(i)
-                available -= size
-    names = {}
-    for index, message in enumerate(result):
-        if message.get('role') == 'assistant':
-            names = {}
-            for call in message.get('tool_calls', []):
-                function = call.get('function', {})
-                names[call.get('id')] = function.get('name')
-                _compact_arguments(
-                    function,
-                    min(max(3000, max_chars // 4), max(800, max_chars // 2))
-                    if (index == last and max_chars) else (max(3000, max_chars // 4) if index == last else 800),
-                )
-        if message.get('role') != 'tool' or index in fresh:
-            continue
-        if index >= first_new and names.get(message.get('tool_call_id')) == 'ask_human':
-            continue
-        content = str(message.get('content', ''))
-        if len(content) > result_chars:
-            message['content'] = _excerpt(content, max(200, result_chars), references.get(index),
-                                          names.get(message.get('tool_call_id')))
 
 
 def _select_turns(result, first_new, evidence, max_chars, important=(), facts=None):

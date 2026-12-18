@@ -66,13 +66,6 @@ CUT_OFF_NOTICE = (
     "again, briefly: call a tool, or give a short final answer. Write a long file in parts."
 )
 
-STALLED_NOTICE = (
-    "Execution control: repeated page scan detected. Read only unseen ranges. Delegate now if "
-    "appropriate and available, otherwise apply the requested change using a small "
-    "script or a targeted edit. For analysis, summarize evidence already collected."
-)
-
-READ_TOOLS = frozenset({"read_file", "read_evidence"})
 WRITE_IN_PARTS = (
     'Write large files in parts. If update_file is unavailable, delegate or produce a smaller complete file. '
     'Otherwise write a minimal skeleton for a new file. Preserve existing work. '
@@ -90,14 +83,6 @@ CONTEXT_GUIDANCE = (
     'Route clarification questions through ask_human or ask_pm when available. '
     'A final reply ends the task. Only send it after delivery or to report a blocker.'
 )
-WORKSPACE_MUTATORS = frozenset({
-    "write_file", "update_file", "run_python", "run_tests", "git_merge", "git_sync", "delete_file"
-})
-READ_HISTORY_RESETS = WORKSPACE_MUTATORS - {"run_python"}
-SCAN_NEUTRAL = frozenset({"list_dir", ASK_HUMAN})
-WRITE_RESET_TOOLS = frozenset({
-    "run_python", "run_tests", "delegate", "ask_pm", "git_merge", "git_publish"
-})
 
 ASK_HUMAN_SCHEMA = {
     "type": "function",
@@ -130,22 +115,17 @@ class AgentSpec:
     max_repeat_errors: int = 3  # same failing call this many times in a row ends the run
     allow_ask_human: bool = True
     approval_tools: frozenset[str] = DEFAULT_APPROVAL_TOOLS  # pause for a human before running
-    max_repeat_successes: int = 3  # identical call AND result; 0 disables the no-progress guard
     finalize_steps: int = 0  # opt-in: reserve final calls for integration and delivery
     context_chars: int = 0
-    tool_result_chars: int = 1600
     defer_cleanup: bool = False
-    context_mode: Literal['excerpt', 'lazy'] = 'excerpt'
     completion: Literal['text', 'finish'] = 'text'
 
     def __post_init__(self):
-        if self.context_mode not in ('excerpt', 'lazy'):
-            raise ValueError('Invalid execution control: context_mode')
         if self.completion not in ('text', 'finish'):
             raise ValueError('Invalid execution control: completion')
-        for name in ('finalize_steps', 'context_chars', 'tool_result_chars'):
+        for name in ('finalize_steps', 'context_chars'):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < (1 if name == 'tool_result_chars' else 0):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError('Invalid execution control: ' + name)
 
 
@@ -186,17 +166,7 @@ class ToolOutcome:
     args: dict
     ok: bool
     error_type: str | None
-    output_fingerprint: str = ""
     output_excerpt: str = ""
-    turn: int = 0
-    msg_index: int = -1
-    seen_full: bool = True
-    output_len: int = 0
-    retried_truncated: bool = False
-
-    @property
-    def repeat_eligible(self) -> bool:
-        return self.seen_full or self.retried_truncated
 
 
 @dataclass
@@ -229,13 +199,11 @@ class RunState:
     final_only: bool = False
     redirected_question: bool = False
     step_limit: int | None = None
-    write_counts: dict[str, int] = field(default_factory=dict)
     text_nudged: bool = False
     text_fallback_rejected: bool = False
     finish_rejections: int = 0
     last_finish_reject_err: str | None = None
     final_only_reason: StopReason = "max_steps"
-    stall_notices: int = 0
     pm_consultation: bool = False
     progress: TaskProgress = field(default_factory=TaskProgress)
     before_digest: dict | None = None
@@ -298,164 +266,23 @@ def _evidence_detail(name: str, args: object) -> str:
     return ""
 
 
-def _group_turns(outcomes: list[ToolOutcome]) -> list[list[ToolOutcome]]:
-    turns: list[list[ToolOutcome]] = []
-    last_key: int | None = None
-    for idx, item in enumerate(outcomes):
-        key = item.turn if item.turn > 0 else -(idx + 1)
-        if turns and key == last_key:
-            turns[-1].append(item)
-        else:
-            turns.append([item])
-            last_key = key
-    return turns
-
-
 def repeated_error(outcomes: list[ToolOutcome], limit: int) -> str | None:
     """Return the fingerprint if the last `limit` tool calls are the same failure, else None.
 
     "In a row" is what separates being stuck from debugging: a model that edits a file
     between two failing test runs breaks the streak; one that just re-runs does not.
-    Read/write `no_progress` rejections are counted per stalled turn rather than per call
-    within a parallel batch. A limit below 1 disables the check.
+    `finish` calls are excluded (bounded separately by finish rejection limits).
+    A limit below 1 disables the check.
     """
-    if limit < 1 or not outcomes:
-        return None
-    turns = _group_turns(outcomes)
-    last_turn_idx = len(turns) - 1
-
-    # Read no_progress: count stalled turns (at most +1 per turn). Only genuine progress
-    # resets the counter. A script alone doesn't prove the page changed. The
-    # next read is allowed through and its fingerprint decides that.
-    seen_pages: set[tuple[tuple[str, str, str], str]] = set()
-    read_stalled = 0
-    write_stalled = 0
-    for idx, batch in enumerate(turns):
-        is_current = idx == last_turn_idx
-        read_progress = False
-        write_progress = False
-        has_read_reject = False
-        has_write_reject = False
-        for item in batch:
-            if item.error_type == "no_progress" and item.name in READ_TOOLS:
-                has_read_reject = True
-                continue
-            if item.error_type == "no_progress" and item.name == "write_file":
-                has_write_reject = True
-                continue
-            if not item.ok:
-                continue
-            if item.name == "list_dir":
-                continue
-            if item.name in READ_TOOLS:
-                if item.output_len > 0 or not item.output_fingerprint:
-                    key = (read_range(item.name, item.args), item.output_fingerprint)
-                    if is_current or item.repeat_eligible:
-                        if key not in seen_pages:
-                            read_progress = True
-                        if item.repeat_eligible:
-                            seen_pages.add(key)
-            else:
-                if item.name not in {ASK_HUMAN, 'run_python'}:
-                    read_progress = True
-                write_progress = True
-                if item.name in READ_HISTORY_RESETS:
-                    seen_pages.clear()
-        if read_progress:
-            read_stalled = 0
-        elif has_read_reject:
-            read_stalled += 1
-        if write_progress:
-            write_stalled = 0
-        elif has_write_reject:
-            write_stalled += 1
-
-    if read_stalled >= limit:
-        return "read:no_progress"
-    if write_stalled >= limit:
-        return "write:no_progress"
-
-    if len(outcomes) < limit:
+    if limit < 1 or len(outcomes) < limit:
         return None
     tail_outcomes = outcomes[-limit:]
-    if any(o.name == FINISH or (o.error_type == "no_progress" and o.name in (READ_TOOLS | {"write_file"}))
-           for o in tail_outcomes):
+    if any(o.name == FINISH for o in tail_outcomes):
         return None
     tail = {error_fingerprint(o) for o in tail_outcomes}
     if len(tail) == 1 and None not in tail:
         return tail.pop()
     return None
-
-
-def repeated_success(outcomes: list[ToolOutcome], limit: int) -> tuple[str, str] | None:
-    """Ignore suppressed calls and unshown truncated reads; a different action/result permits verification again."""
-    actual = [item for item in outcomes
-              if item.error_type != "no_progress" and (item.seen_full or item.name not in READ_TOOLS)]
-    if limit < 1 or len(actual) < limit:
-        return None
-    tail = actual[-limit:]
-    if not all(item.ok and item.output_fingerprint for item in tail):
-        return None
-    keys = {(item.name, json.dumps(item.args, sort_keys=True, ensure_ascii=False, default=str),
-             item.output_fingerprint) for item in tail}
-    if len(keys) == 1:
-        name, args, _ = keys.pop()
-        return name, args
-    return None
-
-
-def read_range(name, args):
-    if name == 'read_file':
-        line = args.get('start_line')
-        if line is None or (type(line) is int and line < 1):
-            line = 1
-        return name, _norm_path(args.get('path')), str(line)
-    return name, str(args.get('id')), str(args.get('offset', 0))
-
-
-def _scan_neutral(item: ToolOutcome) -> bool:
-    return item.name in SCAN_NEUTRAL or item.error_type in {'no_progress', 'research_budget', 'invalid_args'}
-
-
-def _retried_truncated(outcomes: list[ToolOutcome], current: ToolOutcome) -> bool:
-    """A crowded batch can truncate a page that was previously shown intact."""
-    target = read_range(current.name, current.args)
-    for prior in reversed(outcomes):
-        if prior.ok and prior.name in READ_HISTORY_RESETS:
-            break
-        if (prior.turn < current.turn and prior.ok and prior.name == current.name
-                and prior.output_fingerprint == current.output_fingerprint
-                and read_range(prior.name, prior.args) == target):
-            return True
-    return False
-
-
-def repeated_reads(outcomes: list[ToolOutcome], limit: int) -> bool:
-    """Catch a second pass over identical seen pages, including alternating A/B/A/B."""
-    if limit < 1:
-        return False
-    reads = []
-    for item in reversed(outcomes):
-        if _scan_neutral(item) or item.name == 'run_python':
-            continue
-        if item.name not in READ_TOOLS or not item.ok:
-            break
-        if not item.repeat_eligible:
-            continue
-        reads.append(item)
-    seen = set()
-    repeats = total_repeats = 0
-    for item in reversed(reads):
-        # The first prioritized retry can establish a baseline even if still
-        # abbreviated. Only another eligible copy counts against that baseline.
-        pair = (read_range(item.name, item.args), item.output_fingerprint)
-        if pair in seen:
-            repeats += 1
-            total_repeats += 1
-        elif item.output_len > 0:
-            repeats = 0
-        seen.add(pair)
-    return repeats >= limit or total_repeats >= 2 * limit
 
 
 _QUESTION_MARK = re.compile(r"""[?？](?=\s|$|["'”’)\]*])""")
@@ -560,7 +387,6 @@ class Agent:
                 "Carry on without it, or explain why it is needed.",
             )
         self._record(state, req.call_id, req.tool, req.args, result)
-        state.write_counts.clear()
         return self._drive(state, start)
 
     # --- the loop ------------------------------------------------------------------------
@@ -612,10 +438,6 @@ class Agent:
                     log.warning("%s/%s stuck on %s", state.agent_id, state.task_id, fingerprint)
                     output = (f"Stopped: `{last.name}` failed with {last.error_type} "
                               f"{n} times in a row with the same arguments.")
-                    if fingerprint == 'read:no_progress':
-                        output = f'Stopped: {n} repeated page requests made no progress.'
-                    elif fingerprint == 'write:no_progress':
-                        output = f'Stopped: {n} repeated full-file rewrites made no progress.'
                     return self._finish(state, start, False, "stuck", output, fingerprint=fingerprint)
 
             limit = state.step_limit if state.step_limit is not None else self.spec.max_steps
@@ -689,63 +511,16 @@ class Agent:
                                     + json.dumps(recent, ensure_ascii=False))
             control_note = {'role': 'user', 'content': control.strip()} if control else None
 
-            # Keep scan history across scripts, but warn only in response to a read.
-            can_warn = (self.spec.context_chars and not state.final_only and self.spec.max_repeat_successes
-                        and any(o.turn == state.steps and o.name in READ_TOOLS for o in state.outcomes))
             if self.spec.context_chars:
-                shown: set[int] = set()
-                page_chars = self.spec.context_chars // 2
-                seen_keys, abbreviated_keys = set(), set()
-                for o in reversed(state.outcomes):
-                    if o.turn >= state.steps:
-                        continue
-                    if o.ok and o.name in WORKSPACE_MUTATORS:
-                        break
-                    if o.ok and o.name in READ_TOOLS:
-                        key = read_range(o.name, o.args)
-                        if o.seen_full:
-                            seen_keys.add(key)
-                        else:
-                            abbreviated_keys.add(key)
-                abbreviated_keys -= seen_keys
-                priority = {o.msg_index for o in state.outcomes
-                            if o.turn == state.steps and o.ok and o.name in READ_TOOLS
-                            and o.msg_index >= 0 and read_range(o.name, o.args) in abbreviated_keys}
-                stalled_reserve = message_size({'role': 'user', 'content': STALLED_NOTICE}) if (
-                    can_warn
-                    and sum(o.ok and o.name in READ_TOOLS for o in state.outcomes) >= self.spec.max_repeat_successes
-                ) else 0
                 extra_size = message_size(control_note) if control_note else 0
-                budget_chars = max(1, self.spec.context_chars - extra_size - stalled_reserve)
+                budget_chars = max(1, self.spec.context_chars - extra_size)
                 messages = compact_messages(
                     state.messages, state.first_new, references, evidence,
-                    max_chars=budget_chars, result_chars=self.spec.tool_result_chars,
-                    shown=shown, priority=priority, page_chars=page_chars,
-                    lazy=self.spec.context_mode == 'lazy',
+                    max_chars=budget_chars,
                 )
-                for o in state.outcomes:
-                    if self.spec.context_mode == 'lazy' and o.name in READ_TOOLS:
-                        o.seen_full = o.msg_index in shown
-                        o.retried_truncated = False
-                    elif not o.seen_full and o.msg_index >= 0:
-                        if o.msg_index in shown:
-                            o.seen_full = True
-                        elif (self.spec.context_mode == 'excerpt' and o.ok and o.name == 'read_file'
-                              and o.output_len > page_chars and o.turn == state.steps):
-                            # Oversized single page cannot fit intact; its evidence ID was delivered.
-                            o.seen_full = True
-                        elif o.ok and o.turn == state.steps and o.name in READ_TOOLS:
-                            # Visibility is known only after the whole batch is compacted.
-                            # A pending read must not suppress another call in its own batch.
-                            o.retried_truncated = _retried_truncated(state.outcomes, o)
             else:
                 messages = copy.deepcopy(state.messages)
-            notes = []
-            if can_warn and repeated_reads(state.outcomes, self.spec.max_repeat_successes):
-                state.stall_notices += 1
-                notes.append({'role': 'user', 'content': STALLED_NOTICE})
-            if control_note:
-                notes.append(control_note)
+            notes = [control_note] if control_note else []
             if notes or self.spec.context_chars:
                 messages = merge_user_messages(messages + notes)
             state.steps += 1
@@ -828,20 +603,6 @@ class Agent:
                             for call in resp.tool_calls]
 
     def _record(self, state: RunState, call_id: str, name: str, args, result: ToolResult) -> None:
-        if result.ok and name == 'write_file' and isinstance(args, dict) and isinstance(args.get('path'), str):
-            norm = _norm_path(args['path'])
-            count = state.write_counts.get(norm, 0) + 1
-            state.write_counts[norm] = count
-            if self.spec.max_repeat_successes and count == 2:
-                result = replace(
-                    result,
-                    output=(result.output + f'\n[Notice: `{norm}` has now been written in full twice '
-                            'without an intervening check. Prefer `update_file` for targeted edits, '
-                            'verify with `run_python`/`run_tests`, or finish other deliverables.]'),
-                )
-        elif result.ok and name in WRITE_RESET_TOOLS:
-            state.write_counts.clear()
-
         state.messages.append(_tool_message(call_id, result))
         msg_idx = len(state.messages) - 1
         if name == 'read_evidence':
@@ -869,12 +630,7 @@ class Agent:
             args if isinstance(args, dict) else {},
             result.ok,
             result.error_type,
-            hashlib.sha256(result.output.encode()).hexdigest(),
             result.output[:1000],
-            turn=state.steps,
-            msg_index=msg_idx,
-            seen_full=not (self.spec.context_chars and name in READ_TOOLS),
-            output_len=len(result.output),
         )
         state.outcomes.append(outcome)
         state.progress.observe(outcome)
@@ -1057,21 +813,6 @@ class Agent:
             return _error("invalid_args", f"Arguments for `{name}` must be a JSON object.")
 
         # Some providers still emit tools omitted from the current schema.
-        # Reject a stale page request, without blocking access to unseen pages.
-        if (name in READ_TOOLS and self.spec.context_chars
-                and repeated_reads(state.outcomes, self.spec.max_repeat_successes)):
-            target = read_range(name, args)
-            for prior in reversed(state.outcomes):
-                if _scan_neutral(prior):
-                    continue
-                # A script may have edited the workspace. Inspect the new result
-                # before comparing its fingerprint with the pre-script scan.
-                if prior.name not in READ_TOOLS or not prior.ok:
-                    break
-                if prior.repeat_eligible and prior.name == name and read_range(name, prior.args) == target:
-                    return _error('no_progress', 'This page was already returned. Do not scan the file again. '
-                                  'Delegate the change with a concrete brief now, or use a targeted edit '
-                                  'and test it. For a review, summarize findings and missing evidence.')
         if name == 'read_evidence' and self.spec.context_chars:
             eid, offset = args.get('id'), args.get('offset', 0)
             if not isinstance(eid, str) or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
@@ -1113,23 +854,6 @@ class Agent:
         if name not in self._b_tools:
             available = ", ".join(sorted(self._all_tools))
             return _error("invalid_args", f"Unknown tool `{name}`. Available: {available}")
-
-        if name == 'write_file' and self.spec.max_repeat_successes and isinstance(args.get('path'), str):
-            norm = _norm_path(args['path'])
-            if state.write_counts.get(norm, 0) >= 2:
-                return _error(
-                    'no_progress',
-                    f'`{norm}` was already written in full {state.write_counts[norm]} times without '
-                    'an intervening check or feedback. Do not rewrite the whole file again: use '
-                    '`update_file` for targeted edits, verify with `run_python`/`run_tests`, '
-                    'finish other deliverables, or deliver.',
-                )
-
-        previous = repeated_success(state.outcomes, self.spec.max_repeat_successes)
-        if previous == (name, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)):
-            return _error("no_progress", "This exact tool call already succeeded repeatedly with the "
-                          "same output. It was not executed again. Use the existing evidence to "
-                          "report your findings, or take a different action if something must change.")
 
         if name in self.spec.approval_tools:
             return self._approval_request(call_id, name, args)

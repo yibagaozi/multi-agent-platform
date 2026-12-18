@@ -1,7 +1,7 @@
 import copy
 import json
 
-from evaluation.context_replay import WARNING, pairing_errors, replay
+from evaluation.context_replay import WARNING, _intact_tool_indices, pairing_errors, replay
 from orchestrator.context import compact_messages, message_size
 
 
@@ -19,9 +19,8 @@ def test_lazy_keeps_arguments_results_and_whole_pinned_turns():
     messages += exchange('web_fetch', 'w', 'latest' * 400)
     original = copy.deepcopy(messages)
     for limit, expected in [(80000, messages), (4000, messages[:4] + messages[-2:])]:
-        shown = set()
-        view = compact_messages(messages, 1, {}, {}, max_chars=limit, result_chars=100,
-                                lazy=True, shown=shown)
+        view = compact_messages(messages, 1, {}, {}, max_chars=limit, result_chars=100)
+        shown = _intact_tool_indices(messages, view)
         assert [m for m in view if 'Execution-state index' not in m['content']] == expected
         assert shown == ({3, 5, 7} if limit == 80000 else {3, 7})
         assert sum(map(message_size, view)) <= limit
@@ -33,7 +32,7 @@ def test_lazy_excerpts_oversized_last_batch_without_losing_human_reply():
     messages = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'task'}]
     messages += exchange('ask_human', 'h', 'yes' * 100)
     messages += exchange('web_fetch', 'w', 'body' * 1000)
-    view = compact_messages(messages, 1, {5: 'id'}, {}, max_chars=1800, result_chars=300, lazy=True)
+    view = compact_messages(messages, 1, {5: 'id'}, {}, max_chars=1800, result_chars=300)
     assert view[3] == messages[3] and 'Full tool evidence: id' in view[5]['content']
     assert not pairing_errors(view)
     assert pairing_errors(view[:-1]) == pairing_errors([view[-1]]) == 1
@@ -77,9 +76,8 @@ def test_progressive_shortens_oldest_before_eviction_and_reports_intact_results(
     messages += exchange('web_fetch', 'w', 'A' * 3600)
     messages += exchange('run_python', 'p', 'B' * 2000)
     messages += exchange('read_file', 'r', 'C' * 2000)
-    shown = set()
-    view = compact_messages(messages, 1, {3: 'e1'}, {}, max_chars=7000, result_chars=300,
-                            lazy=True, shown=shown, page_chars=2, priority=[3])
+    view = compact_messages(messages, 1, {3: 'e1'}, {}, max_chars=7000, result_chars=300)
+    shown = _intact_tool_indices(messages, view)
     assert len(view) == len(messages) and view[4:] == messages[4:]
     assert 'Full tool evidence: e1' in view[3]['content'] and shown == {5, 7}
     assert sum(map(message_size, view)) <= 7000 and not pairing_errors(view)
@@ -94,9 +92,9 @@ def test_evicted_delegate_still_has_all_facts_and_latest_batch_gets_remaining_sp
     a, b = exchange('web_fetch', 'w', 'A' * 15000), exchange('run_python', 'p', 'B' * 15000)
     a[0]['tool_calls'] += b[0]['tool_calls']
     messages.extend([*a, b[1]])
-    shown = set()
     view = compact_messages(messages, 1, {3: 'e1', 7: 'e2', 8: 'e3'}, {},
-                            max_chars=15000, result_chars=300, lazy=True, shown=shown)
+                            max_chars=15000, result_chars=300)
+    shown = _intact_tool_indices(messages, view)
     assert headers in view[1]['content'] and 'claimed success' not in str(view)
     assert not pairing_errors(view) and sum(map(message_size, view)) <= 15000
     assert shown == {5}

@@ -107,7 +107,7 @@ def test_compaction_keeps_tool_turns_order_human_answers_and_full_raw_trace():
     rt = FakeRuntime([call('ask_human', {'question': 'Language?'}),
                       call('read_file', {'path': 'source.txt'}), say('done')],
                      results={'read_file': ok(long)})
-    agent = Agent(AgentSpec('a', 'p', context_chars=1800, tool_result_chars=300), rt, on_trace=traces.append)
+    agent = Agent(AgentSpec('a', 'p', context_chars=1800), rt, on_trace=traces.append)
     pause = agent.run('goal', 'CURRENT TASK')
     assert agent.resume(pause.suspension, answer='English, sourced quotations only').ok
     messages = rt.chat_calls[-1]['messages']
@@ -145,7 +145,7 @@ def test_evidence_pagination_returns_retained_text():
         assert 'END' in messages[-1]['content']
         return say('Read retained end')
     rt.chat = chat
-    assert Agent(AgentSpec('a', 'p', context_chars=30000, tool_result_chars=200), rt).run('g', 'Read').ok
+    assert Agent(AgentSpec('a', 'p', context_chars=12000), rt).run('g', 'Read').ok
 
 
 def test_cache_shares_inflight_and_separates_scenarios():

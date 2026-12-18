@@ -14,7 +14,7 @@ from orchestrator.evidence import EvidenceStore
 from tests.fakes import ALL_TOOLS, FakeRuntime, call, fail, ok, say
 
 
-CONTEXT = {'context_chars': 80000, 'context_mode': 'lazy'}
+CONTEXT = {'context_chars': 80000}
 
 
 def names(request):
@@ -193,7 +193,7 @@ def test_evicted_ids_disappear_from_markers_and_unknown_id_advice(monkeypatch):
     rt = FakeRuntime([call('web_fetch', {'url': 'one'}), call('web_fetch', {'url': 'two'}),
                       call('read_evidence', {'id': 'e1'}), say('done')],
                      tools=ALL_TOOLS, results={'web_fetch': ok('body' * 4000)})
-    result = Agent(AgentSpec('a', 'p', context_chars=8000, tool_result_chars=400), rt).run('g', 'task')
+    result = Agent(AgentSpec('a', 'p', context_chars=8000), rt).run('g', 'task')
     assert 'Full tool evidence: e1' in str(rt.chat_calls[1]['messages'])
     second = str(rt.chat_calls[2]['messages'])
     assert 'Full tool evidence: e1' not in second and 'Full tool evidence: e2' in second

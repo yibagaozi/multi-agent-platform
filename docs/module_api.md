@@ -352,21 +352,18 @@ reset_all(keep_memory: bool = True) -> None
 
 ## Optional execution controls / 现场优化接口
 
-最新扩展见 [单次对话自动交付修复](单次对话自动交付修复.md)：评测 profile 默认共享 160 次调用，
-最多两轮各 20 次自动补做、一次无工具空回复补答。`Team.continue_goal(task_id, instruction)`
-关联同一目标，不重新分配初始预算；`group_message` 的简短继续命令也使用此入口。
-`group_message(text, new_goal=True)` 可显式开始独立任务，配置中的顺序任务使用该选项。
-`RunResult` 增加 `attempts`、`tool_checks`、`delivery` 和 `supplementary_final`。
-trace 增加 `goal_recovery`、`goal_segment_finish`、`task_resume`；同目标人工接续的 runtime
-任务日志采用 `kind=task_update`，原目标记录原位更新，旧验收/快照保留在 revisions。
-`model_request.final_response_retry` 标识唯一无工具补答；它的 LLM Token 仍只按实际事件计算一次。
-
-补答只解决正文缺失；正常阶段依靠补答才返回的目标仍会在有额度时进入自动整合检查，
-避免只生成一份交接说明便跳过实际补做。
+评测 profile 默认启用显式 `finish` 交付验证、懒惰渐进式上下文压缩（lazy progressive compaction）、
+共享 160 次模型调用预算、以及最多两轮各 20 次的差距驱动自动补做（gap-driven recovery）。
+`Team.continue_goal(task_id, instruction)` 关联同一目标，使用剩余补做额度，不重新分配初始预算；
+`group_message` 的简短继续命令也使用此入口。`group_message(text, new_goal=True)` 可显式开始独立任务，
+配置中的顺序任务使用该选项。`RunResult` 包含 `attempts`、`tool_checks`、`delivery`、`progress` 和 `verification`。
+trace 包含 `goal_recovery`、`goal_segment_finish`、`task_progress`、`finish_verification`、`task_resume`；
+同目标人工接续的 runtime 任务日志采用 `kind=task_update`，原目标记录原位更新，旧验收/快照保留在 revisions。
 
 Existing direct calls remain valid. Raw `AgentSpec` defaults keep `finalize_steps=0`,
-`context_chars=0`, `defer_cleanup=False`; raw `Team` defaults to `goal_policy=None`.
-The evaluation CLI applies a standard or classroom profile explicitly at its adapter layer.
+`context_chars=0`, `defer_cleanup=False`, `completion="text"`; raw `Team` defaults to `goal_policy=None`.
+The evaluation CLI applies a `standard` (`context_chars=80000`) or `classroom` (`context_chars=24000`, `network="off"`)
+profile explicitly at its adapter layer.
 
 ```python
 from orchestrator import Team
@@ -375,29 +372,54 @@ from orchestrator.budget import GoalPolicy
 team = Team(runtime, members=members, lead="lead",
             goal_policy=GoalPolicy(max_model_calls=80, reserve_calls=8),
             spec_overrides={"max_steps": 40, "finalize_steps": 4,
-                            "context_chars": 24000, "tool_result_chars": 1600,
+                            "context_chars": 80000, "completion": "finish",
                             "defer_cleanup": True})
 ```
+
+### Execution Control Knobs
+
+| Scope | Knob | Default | What it bounds |
+| --- | --- | --- | --- |
+| `AgentSpec` | `max_steps` | `20` | Model calls per single task attempt (across human resumes). |
+| `AgentSpec` | `deadline_s` | `None` | Active seconds per task attempt (human and teammate waits excluded). |
+| `AgentSpec` | `tool_timeout_s` | `60` | Per-tool execution timeout passed to Module B (seconds). |
+| `AgentSpec` | `max_repeat_errors` | `3` | Consecutive identical failing tool calls (same tool, args, error type; `finish` excluded) before stopping as `stuck`. |
+| `AgentSpec` | `allow_ask_human` | `True` | Whether `ask_human` is exposed to this agent. |
+| `AgentSpec` | `approval_tools` | `{"git_push", "delete_file"}` | Tools that pause for human approval before calling Module B. |
+| `AgentSpec` | `finalize_steps` | `0` | Final-call closing window: hides/blocks research, delegation, and risky tools; final turn exposes only `finish` (in `finish` mode) or no tools (in `text` mode). |
+| `AgentSpec` | `context_chars` | `0` | Serialized request character cap for lazy progressive compaction (`0` disables compaction and `read_evidence`). Profiles set `80000` (`standard`) or `24000` (`classroom`). |
+| `AgentSpec` | `defer_cleanup` | `False` | Defers deletion of `.scratch/` and `.validation/` files created in the attempt until after delivery. |
+| `AgentSpec` | `completion` | `"text"` | `"text"` ends on plain assistant text; `"finish"` requires verified `finish(summary, artifacts, checks, open_issues)`. Profiles set `"finish"`. |
+| `GoalPolicy` | `max_model_calls` | `120` | Logical model calls across the root goal's execution phase (profiles default `160`). |
+| `GoalPolicy` | `active_seconds` | `600` | Cooperative active wall time across the root goal (human wait excluded). |
+| `GoalPolicy` | `reserve_calls` | `8` | Calls reserved exclusively for the goal owner to integrate and deliver. |
+| `GoalPolicy` | `max_subtasks` | `6` | Total delegated subtasks per root goal. |
+| `GoalPolicy` | `max_dispatches_per_agent` | `2` | Delegations per target agent per root goal (+1 once if a subtask is interrupted). |
+| `GoalPolicy` | `max_web_calls` | `24` | Uncached web search/fetch calls per root goal (cache hits are refunded). |
+| `GoalPolicy` | `web_calls_per_agent` | `8` | Uncached web search/fetch calls per agent per root goal (hidden from schemas once exhausted). |
+| `GoalPolicy` | `recovery_rounds` | `0` | Maximum gap-driven bounded recovery rounds after `OUT_OF_BUDGET` or `stuck` (profiles default `2`; stops early when a recovery round produces no new facts). |
+| `GoalPolicy` | `recovery_calls` | `16` | Model call cap per recovery round (profiles default `20`). |
+| `GoalPolicy` | `recovery_seconds` | `120` | Active time cap per recovery round (seconds). |
+
+Removed legacy evaluation keys (`context_mode`, `max_repeat_successes`, `tool_result_chars`,
+`final_response_retries`, `final_response_calls`, and other unknown keys in `spec_overrides` or `goal_policy`)
+are accepted, ignored, and logged once during suite validation for backward compatibility.
 
 - `GoalPolicy` limits logical model calls, cooperative active time, subtask dispatches and
   research calls across the entire root goal, including model retries and lead consultations.
   Runtime HTTP retries within one `chat()` are not separate logical calls. New root goals
   receive fresh budgets; scene dialogue/workspaces remain intact.
-- `goal_budget` / `goal_deadline` are additional unsuccessful stop reasons. Unfinished work
-  is saved to the actor's branch, with an explicit incomplete-delivery output.
-- `finalize_steps` restricts new research/delegation/cleanup during closing and offers no
-  tools on the final model call. Calls returned despite these restrictions are rejected.
-- `context_chars` enables request compaction and native `read_evidence(id, offset=0)`.
-  Evidence is per attempt, each page up to 12000 characters; raw traces remain complete.
+- `goal_budget`, `goal_deadline`, and `unverified_finish` are unsuccessful stop reasons whose
+  unfinished work is saved to the actor's branch and eligible for gap-driven bounded recovery.
+- `context_chars` enables lazy progressive compaction and goal-scoped `read_evidence(id, offset=0)`
+  with short sequential IDs (`e1`, `e2`, ...) shareable within a goal; each page returns up to
+  12000 characters while raw traces remain complete.
 - `model_request` traces include actual `messages`, `raw_messages`, `closing`, `budget`.
-  `task_finish` includes `budget`. Observers remain optional and failure isolated.
-- `web_fetch` supports `start_char`; web observations share a bounded per-scene cache.
-  Errors and challenge pages remain failed observations. `LLM_EXTRA_BODY` cannot override
-  protected conversation/model/tool/stream settings.
-- Evaluation JSON adds `network`, `inputs`, `goal_policy`, and task `required_outputs`.
-  Relative input paths resolve from the suite file. Classroom disables web tools, while
+  `task_finish` includes `budget`; `llm` and task usage include `cached_tokens` when reported.
+- `web_fetch` supports `start_char`; web observations share a bounded per-scene cache and
+  cache hits refund web budget. `LLM_EXTRA_BODY` cannot override protected request settings.
+- Evaluation JSON supports `network`, `inputs`, `goal_policy`, and task `required_outputs`.
+  Relative input paths resolve from the suite file. Classroom disables web tools while
   retaining the real model connection. `--mode offline` alone selects scripted responses.
-- New runs snapshot each subtask's own workspace before releasing the actor. Existing
-  historical goal snapshots are retained without retroactive changes.
 
 Configuration, commands and limitations: [现场运行优化说明](现场运行优化说明.md).
