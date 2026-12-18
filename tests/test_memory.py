@@ -84,6 +84,25 @@ def test_consolidation_validates_evidence_and_model_failure(tmp_path):
     assert len(store.list("dev")) == 1
 
 
+def test_consolidation_keeps_valid_lessons_and_drops_invented_ids(tmp_path):
+    store = MemoryStore(tmp_path, "s")
+    evidence = [{"id": "err", "kind": "error", "text": "Overlap test failed"},
+                {"id": "trace-3", "kind": "observation", "text": "Read booking.py"}]
+
+    def model(messages, **kwargs):
+        return SimpleNamespace(content=json.dumps({"lessons": [
+            {"category": "failure", "content": "Check overlapping intervals", "evidence_ids": ["err", "e12", {"id": "e3"}]},
+            {"category": "failure", "content": "Agent-internal reference only", "evidence_ids": ["e29"]},
+            {"category": "failure", "content": "No error evidence", "evidence_ids": ["trace-3"]},
+        ]}))
+
+    result = store.consolidate("dev", "t", acceptance="failed", evidence=evidence, chat=model)
+    assert result["status"] == "ok" and len(result["added"]) == 1
+    assert result["rejected"] == ["Unknown or missing evidence IDs", "Unsupported failure lesson"]
+    [kept] = store.list("dev")
+    assert "overlapping" in kept["content"] and [e["id"] for e in kept["evidence"]] == ["err"]
+
+
 def test_real_memory_callback_is_injected(tmp_path):
     store = MemoryStore(tmp_path, "s")
     key = add(store, agent="coder")

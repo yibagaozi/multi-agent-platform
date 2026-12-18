@@ -147,6 +147,8 @@ class MemoryStore:
                     "Do not use observation/dialogue IDs as substitutes for these required kinds. Return JSON only: "
                     '{"lessons":[{"category":"failure","content":"...",'
                     '"evidence_ids":["existing-id"],"tags":["keyword"]}]}. '
+                    "evidence_ids must be the id values of the supplied evidence items, not reference "
+                    "labels such as e12 that appear inside evidence text. "
                     "Return an empty lessons list if nothing is supported. At most 5 lessons."
                 )},
                 {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
@@ -155,35 +157,51 @@ class MemoryStore:
             lessons = payload["lessons"]
             if not isinstance(lessons, list) or len(lessons) > 5:
                 raise ValueError("Expected up to five lessons")
-            # Validate the whole response before writing any part of it.
-            pending = []
+            # Check every lesson before writing any. A lesson that fails is left out with its
+            # reason; the others are kept. Unknown IDs (such as an agent's own e12 references)
+            # are dropped, and the lesson must still stand on the supplied evidence it cites.
+            pending, rejected = [], []
             for lesson in lessons:
-                ids = lesson["evidence_ids"]
-                if not isinstance(ids, list) or not ids or any(i not in available for i in ids):
-                    raise ValueError("Unknown or missing evidence IDs")
-                selected = [available[i] for i in ids]
-                category = lesson["category"]
-                if category == "success" and (acceptance != "passed" or not any(
-                        e.get("kind") == "acceptance" for e in selected)):
-                    raise ValueError("Unsupported success lesson")
-                if category == "failure" and not any(e.get("kind") == "error" for e in selected):
-                    raise ValueError("Unsupported failure lesson")
-                if category == "requirement" and not any(e.get("kind") == "human" for e in selected):
-                    raise ValueError("Unconfirmed human requirement")
-                if category not in {"success", "failure", "requirement", "project_state"}:
-                    raise ValueError("Invalid category")
-                if not isinstance(lesson["content"], str) or not lesson["content"].strip():
-                    raise ValueError("Empty lesson")
-                tags = lesson.get("tags", [])
-                if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
-                    raise ValueError("Invalid tags")
-                pending.append((lesson, selected))
+                try:
+                    pending.append(self._checked_lesson(lesson, available, acceptance))
+                except (KeyError, TypeError, ValueError) as error:
+                    rejected.append(str(error))
+            if lessons and not pending:
+                raise ValueError("; ".join(dict.fromkeys(rejected)))
             added = [self.add(agent_id, lesson["content"], category=lesson["category"],
                               source_task=task_id, evidence=selected, acceptance=acceptance,
                               tags=lesson.get("tags")) for lesson, selected in pending]
-            return {"status": "ok", "added": added}
+            result = {"status": "ok", "added": added}
+            if rejected:
+                result["rejected"] = rejected
+            return result
         except Exception as error:
             return {"status": "error", "added": [], "error": str(error)}
+
+    @staticmethod
+    def _checked_lesson(lesson: dict, available: dict, acceptance: str) -> tuple[dict, list[dict]]:
+        ids = lesson["evidence_ids"]
+        if not isinstance(ids, list):
+            raise ValueError("Missing evidence IDs")
+        selected = [available[i] for i in dict.fromkeys(i for i in ids if isinstance(i, str)) if i in available]
+        if not selected:
+            raise ValueError("Unknown or missing evidence IDs")
+        category = lesson["category"]
+        if category not in {"success", "failure", "requirement", "project_state"}:
+            raise ValueError("Invalid category")
+        if category == "success" and (acceptance != "passed" or not any(
+                e.get("kind") == "acceptance" for e in selected)):
+            raise ValueError("Unsupported success lesson")
+        if category == "failure" and not any(e.get("kind") == "error" for e in selected):
+            raise ValueError("Unsupported failure lesson")
+        if category == "requirement" and not any(e.get("kind") == "human" for e in selected):
+            raise ValueError("Unconfirmed human requirement")
+        if not isinstance(lesson["content"], str) or not lesson["content"].strip():
+            raise ValueError("Empty lesson")
+        tags = lesson.get("tags", [])
+        if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+            raise ValueError("Invalid tags")
+        return lesson, selected
 
 
 def snapshot_memory(source: str | Path, destination: str | Path) -> None:
