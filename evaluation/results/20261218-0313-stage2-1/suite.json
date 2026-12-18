@@ -1,0 +1,269 @@
+{
+  "version": 1,
+  "title": "Instructor Mid Test",
+  "scenarios": [
+    {
+      "id": "scenario_1_software_engineering",
+      "lead": "lead",
+      "members": [
+        {
+          "id": "lead",
+          "title": "Technical Lead",
+          "prompt": "You are the technical lead of a software development team. You are responsible for understanding the user’s goals, shaping the overall technical approach, coordinating software delivery, and discussing important questions and trade-offs with the user.",
+          "delegates_to": [
+            "dev",
+            "qa",
+            "release"
+          ]
+        },
+        {
+          "id": "dev",
+          "title": "Software Developer",
+          "prompt": "You are the software developer on a software development team. You are responsible for turning requirements into working software, solving technical problems during development, and improving the implementation in response to feedback from the team and the user.",
+          "delegates_to": []
+        },
+        {
+          "id": "qa",
+          "title": "Test Engineer",
+          "prompt": "You are the test engineer on a software development team. You are responsible for examining the software from the user’s perspective and assessing its quality. Decide how best to validate it, identify problems, verify improvements, and communicate your assessment to the team.",
+          "delegates_to": []
+        },
+        {
+          "id": "release",
+          "title": "Release Manager",
+          "prompt": "You are the release manager of a software development team. You are responsible for version management, delivering runnable software, and preparing release notes so that users can obtain and use the team’s work. You also support subsequent version updates.",
+          "delegates_to": []
+        }
+      ],
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "Our team currently manages meeting rooms using a shared spreadsheet. We often run into double bookings and records that are not updated after cancellations. Please build a usable meeting room booking system that makes it easy to check availability, book rooms, and cancel bookings. Show me what you have built and explain how to use it. If you need to understand how we work or need other information, you can ask me in the group.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "Availability, booking and cancellation work, including overlap prevention and consistent cancelled records."
+            },
+            {
+              "id": "criterion-2",
+              "description": "Runnable software and clear usage/demonstration instructions are delivered; functional claims have execution evidence."
+            }
+          ],
+          "checks": []
+        },
+        {
+          "id": "task-2",
+          "prompt": "Extend the meeting room booking system with an interactive dashboard for the person managing the rooms. For a selected date range, it should show how often each room is booked, the total time reserved, the busiest days and times, and how often bookings are cancelled. Use clear charts and summaries so the manager can identify heavily used and underused rooms and decide whether to change room allocation. Use the system's booking records; You can ask me about unclear requirements during development.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "The existing booking system is extended, and the dashboard uses its actual booking records."
+            },
+            {
+              "id": "criterion-2",
+              "description": "Date filtering, per-room booking frequency, reserved duration, busiest days/times and cancellations are shown with clear interactive charts/summaries."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "scenario_1_software_engineering 2",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "context_mode": "lazy",
+        "tool_result_chars": 1000,
+        "defer_cleanup": true,
+        "final_response_retries": 1
+      },
+      "profile": "standard",
+      "network": "on",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120,
+        "final_response_calls": 1
+      }
+    },
+    {
+      "id": "scenario_2_newsroom",
+      "lead": "chief_editor",
+      "members": [
+        {
+          "id": "chief_editor",
+          "title": "Editor-in-Chief",
+          "prompt": "You are the editor-in-chief of a newsroom. You are responsible for the choice of stories, reporting angles, and overall quality. Coordinate the team’s work to produce news content suited to its intended readers, and discuss editorial judgments with the requester.",
+          "delegates_to": [
+            "reporter",
+            "fact_checker",
+            "editor"
+          ]
+        },
+        {
+          "id": "reporter",
+          "title": "Reporter",
+          "prompt": "You are a reporter in a newsroom. You are responsible for finding story leads, gathering information, and investigating facts to provide well-supported material for reporting. Continue following up on questions that deserve further investigation.",
+          "delegates_to": []
+        },
+        {
+          "id": "fact_checker",
+          "title": "Fact-Checker",
+          "prompt": "You are the fact-checker in a newsroom. You are responsible for checking facts, sources, and key claims in reporting, identifying insufficient or conflicting evidence, and sharing your findings with the team.",
+          "delegates_to": []
+        },
+        {
+          "id": "editor",
+          "title": "Editor",
+          "prompt": "You are an editor in a newsroom. You are responsible for organizing and refining articles so that they are accurate, clear, and suitable for their readers. Continue revising the content in response to reporting findings and team feedback.",
+          "delegates_to": []
+        }
+      ],
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "We want to produce a news report on “AI on HKUST University Campuses” for students and faculty. Please choose a specific recent event worth reporting, investigate it, and prepare the report for publication across different channels. Help readers understand what happened and why it matters. You can discuss the choice of story and the audience’s needs with me.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "A specific recent, verifiable HKUST-campus AI event is investigated with identifiable sources and accurate claims."
+            },
+            {
+              "id": "criterion-2",
+              "description": "The report explains what happened and why it matters to students/faculty, with content adapted for different publication channels."
+            }
+          ],
+          "checks": []
+        },
+        {
+          "id": "task-2",
+          "prompt": "Please investigate the following claim: \"AI-writing detectors can reliably determine whether a university student's assignment was written by AI.\" Examine the evidence and produce a fact-check article for students and faculty explaining your conclusion and any remaining uncertainty. You can discuss the interpretation of the claim, editorial angle, and questions that arise with me during the process.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "The detector-reliability claim is defined and assessed against identifiable research evidence, including limitations and conflicting evidence."
+            },
+            {
+              "id": "criterion-2",
+              "description": "The fact-check gives an evidence-supported conclusion and remaining uncertainty for students and faculty."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "scenario_2_newsroom 2",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "context_mode": "lazy",
+        "tool_result_chars": 1000,
+        "defer_cleanup": true,
+        "final_response_retries": 1
+      },
+      "profile": "standard",
+      "network": "on",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120,
+        "final_response_calls": 1
+      }
+    },
+    {
+      "id": "scenario_3_securities_fund",
+      "lead": "fund_manager",
+      "members": [
+        {
+          "id": "fund_manager",
+          "title": "Fund Manager",
+          "prompt": "You are the fund manager of a securities investment fund. You are responsible for setting the investment objectives and portfolio direction, combining investment research, risk assessments, and client input to make investment decisions, and explaining the trade-offs involved.",
+          "delegates_to": [
+            "research",
+            "risk",
+            "marketing"
+          ]
+        },
+        {
+          "id": "research",
+          "title": "Investment Research Analyst",
+          "prompt": "You are an investment research analyst at a securities investment fund. You are responsible for researching markets, industries, and securities, providing analysis and evidence for investment proposals, and reassessing investment judgments as new information becomes available.",
+          "delegates_to": []
+        },
+        {
+          "id": "risk",
+          "title": "Risk Manager",
+          "prompt": "You are the risk manager of a securities investment fund. You are responsible for identifying and assessing investment risks, examining whether proposals suit the client’s objectives and risk tolerance, and recommending ways to manage those risks.",
+          "delegates_to": []
+        },
+        {
+          "id": "marketing",
+          "title": "Marketing Specialist",
+          "prompt": "You are the marketing specialist at a securities investment fund. You are responsible for understanding clients’ needs and concerns, communicating them to the team, and explaining investment proposals and changes in materials that clients can understand.",
+          "delegates_to": []
+        }
+      ],
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "I am 25 years old, have HKD 1,000,000, and would like to invest in US stocks. Please research and develop a simulated investment proposal for me, explain the reasons for the allocation and its risks, and prepare an introduction I can understand. You can ask me further questions about my investment objectives, time horizon, and risk preferences.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "The simulated US-stock allocation accounts for the HKD 1,000,000 client, their clarified objectives, horizon and risk preferences (or explicit unresolved assumptions)."
+            },
+            {
+              "id": "criterion-2",
+              "description": "Research supports allocation reasons; suitability, key risks and a client-understandable introduction are included. No real trades are required."
+            }
+          ],
+          "checks": []
+        },
+        {
+          "id": "task-2",
+          "prompt": "Taking an end-of-2026 perspective, prepare an analytical presentation for our fund team on the future of the semiconductor industry. Deliver it as HTML slides that can be opened and presented slide by slide in a browser. Develop your judgments through research and explain the investment implications and key risks. Decide the research scope, content structure, and presentation design yourselves. If you need to clarify the audience, analytical focus, or other information, you can discuss it with me during the process.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "The end-of-2026 semiconductor outlook uses dated research, distinguishes facts and forecasts, and explains investment implications and key risks."
+            },
+            {
+              "id": "criterion-2",
+              "description": "An HTML slide deck exists, with usable browser presentation/navigation; research scope and structure suit the fund team."
+            }
+          ],
+          "checks": [
+            {
+              "type": "file_exists",
+              "path": "**/*.html"
+            }
+          ]
+        }
+      ],
+      "source": "scenario_3_securities_fund 2",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "context_mode": "lazy",
+        "tool_result_chars": 1000,
+        "defer_cleanup": true,
+        "final_response_retries": 1
+      },
+      "profile": "standard",
+      "network": "on",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120,
+        "final_response_calls": 1
+      }
+    }
+  ]
+}

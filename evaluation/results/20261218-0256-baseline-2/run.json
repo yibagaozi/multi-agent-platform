@@ -1,0 +1,19 @@
+{
+  "run_id": "run-6951c2518bac4bae",
+  "started_at": "2026-12-18T02:56:24.254189+00:00",
+  "mode": "live",
+  "human": "unattended",
+  "memory": "on",
+  "sandbox": "docker",
+  "judge": "on",
+  "consolidate": "on",
+  "profile": "standard",
+  "network": "scenario-config",
+  "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/map-baseline/.evaluation/baseline-2-1797562583/work",
+  "scenario_ids": [
+    "scenario_1_software_engineering",
+    "scenario_2_newsroom",
+    "scenario_3_securities_fund"
+  ],
+  "finished_at": "2026-12-18T03:11:14.139850+00:00"
+}

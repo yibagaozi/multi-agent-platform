@@ -1,0 +1,26 @@
+{
+  "run_id": "run-e72eb9a8658446eb",
+  "started_at": "2026-12-18T11:20:26.853705+00:00",
+  "mode": "live",
+  "human": "unattended",
+  "memory": "on",
+  "sandbox": "docker",
+  "judge": "on",
+  "consolidate": "on",
+  "profile": "standard",
+  "network": "scenario-config",
+  "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/map-stage2/.evaluation/finaltest-think-1797592826/work",
+  "scenario_ids": [
+    "01_equipment_lending",
+    "02_reimbursement_claims",
+    "03_campus_accessibility",
+    "04_hall_housing_fact_check",
+    "05_portfolio_adjustment",
+    "06_retirement_withdrawals",
+    "07_workshop_registration",
+    "08_lost_and_found",
+    "09_reusable_cups_fact_check",
+    "10_clinic_cost_briefing"
+  ],
+  "finished_at": "2026-12-18T11:28:30.072553+00:00"
+}

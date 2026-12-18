@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "title": "ARIN5202 Final Project Test Set (criteria derived from task text) via team templates",
+  "scenarios": [
+    {
+      "id": "05_portfolio_adjustment",
+      "name": "05_portfolio_adjustment",
+      "lead": "lead",
+      "members": [
+        {
+          "id": "lead",
+          "title": "Fund Manager",
+          "prompt": "You are the fund manager of a securities investment fund. You are responsible for setting the investment objectives and portfolio direction, combining investment research, risk assessments, and client input to make investment decisions, and explaining the trade-offs involved.",
+          "delegates_to": [
+            "member1",
+            "member2",
+            "member3"
+          ]
+        },
+        {
+          "id": "member1",
+          "title": "Investment Research Analyst",
+          "prompt": "You are an investment research analyst at a securities investment fund. You are responsible for researching markets, industries, and securities, providing analysis and evidence for investment proposals, and reassessing investment judgments as new information becomes available.",
+          "delegates_to": []
+        },
+        {
+          "id": "member2",
+          "title": "Risk Manager",
+          "prompt": "You are the risk manager of a securities investment fund. You are responsible for identifying and assessing investment risks, examining whether proposals suit the client’s objectives and risk tolerance, and recommending ways to manage those risks.",
+          "delegates_to": []
+        },
+        {
+          "id": "member3",
+          "title": "Marketing Specialist",
+          "prompt": "You are the marketing specialist at a securities investment fund. You are responsible for understanding clients’ needs and concerns, communicating them to the team, and explaining investment proposals and changes in materials that clients can understand.",
+          "delegates_to": []
+        }
+      ],
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "I am 30 years old and have a simulated investment portfolio worth HKD 1,000,000: 50% in a US technology-sector equity ETF, 30% in a broad US equity-market ETF, and 20% in HKD cash. I will need HKD 300,000 for postgraduate tuition in about 18 months. The rest is for investment over at least seven years. I have a separate emergency fund and will not add money to this portfolio before tuition is due.\n\nPlease propose a simulated portfolio adjustment that serves both goals. Use only these figures and assumptions:\n- Buying or selling an equity holding costs 0.1% of the amount traded.\n- Cash has no yield and no fee; ignore annual fund fees.\n- Both ETFs are priced in USD; assume the HKD/USD exchange rate stays fixed, and discuss currency exposure only in words.\n- Stress scenario: the equity holdings fall 25% before tuition is due.\n\nAssess how concentrated the current portfolio is and how the two ETFs overlap. Compare two alternative allocations, with tables in percentages and HKD for the current portfolio and both alternatives. For each alternative, show the trading cost, whether HKD 300,000 is available on time under the stress scenario, and the trade-off for the long-term portion.\n\nDo not look up or cite prices, returns, fees, exchange rates, or any other outside data. State and label any further assumption. Treat the stress scenario as a scenario, not a forecast. Prepare a client-facing proposal of no more than 500 words, plus the tables. This is a simulation; no trades should be executed. You can ask me about the timing of tuition payments and how much loss I can accept.",
+          "checks": [],
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "Concentration and ETF overlap are assessed; tables in percentages and HKD cover the current portfolio and two alternatives; each alternative shows trading cost (0.1%), whether HKD 300,000 is available on time under the 25% equity fall, and the long-term trade-off; calculations are arithmetically correct."
+            },
+            {
+              "id": "criterion-2",
+              "description": "A client-facing proposal of at most 500 words plus tables is delivered. Uses only the given figures and assumptions, labels any further assumption, treats the stress case as a scenario not a forecast, and executes no trades."
+            }
+          ]
+        }
+      ],
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "network": "off",
+      "source": "ARIN5202 Final Project Test Set/05_portfolio_adjustment",
+      "team_snapshot": {
+        "team_source": "custom",
+        "template_id": "custom-3f543538de114f3fa8e34dc19dc5cd5c",
+        "name": "05_portfolio_adjustment",
+        "memory_policy": "session_namespace",
+        "members": [
+          {
+            "id": "lead",
+            "title": "Fund Manager",
+            "prompt": "You are the fund manager of a securities investment fund. You are responsible for setting the investment objectives and portfolio direction, combining investment research, risk assessments, and client input to make investment decisions, and explaining the trade-offs involved.",
+            "delegates_to": [
+              "member1",
+              "member2",
+              "member3"
+            ]
+          },
+          {
+            "id": "member1",
+            "title": "Investment Research Analyst",
+            "prompt": "You are an investment research analyst at a securities investment fund. You are responsible for researching markets, industries, and securities, providing analysis and evidence for investment proposals, and reassessing investment judgments as new information becomes available.",
+            "delegates_to": []
+          },
+          {
+            "id": "member2",
+            "title": "Risk Manager",
+            "prompt": "You are the risk manager of a securities investment fund. You are responsible for identifying and assessing investment risks, examining whether proposals suit the client’s objectives and risk tolerance, and recommending ways to manage those risks.",
+            "delegates_to": []
+          },
+          {
+            "id": "member3",
+            "title": "Marketing Specialist",
+            "prompt": "You are the marketing specialist at a securities investment fund. You are responsible for understanding clients’ needs and concerns, communicating them to the team, and explaining investment proposals and changes in materials that clients can understand.",
+            "delegates_to": []
+          }
+        ],
+        "original_ids": {
+          "fund_manager": "lead",
+          "research": "member1",
+          "risk": "member2",
+          "marketing": "member3"
+        }
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    }
+  ]
+}

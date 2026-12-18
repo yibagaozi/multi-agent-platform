@@ -1,0 +1,19 @@
+{
+  "run_id": "run-116fa7f99179460d",
+  "started_at": "2026-12-17T16:37:53.768751+00:00",
+  "mode": "live",
+  "human": "unattended",
+  "memory": "on",
+  "sandbox": "docker",
+  "judge": "on",
+  "consolidate": "on",
+  "profile": "standard",
+  "network": "scenario-config",
+  "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/multi-agent-platform/.evaluation/midtest-1797525473000/work",
+  "scenario_ids": [
+    "scenario_1_software_engineering",
+    "scenario_2_newsroom",
+    "scenario_3_securities_fund"
+  ],
+  "finished_at": "2026-12-17T16:45:03.751120+00:00"
+}

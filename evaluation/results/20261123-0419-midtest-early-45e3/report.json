@@ -1,0 +1,205 @@
+{
+  "run": {
+    "run_id": "run-45e3f69eba3a4a57",
+    "started_at": "2026-11-23T04:19:33.199822+00:00",
+    "mode": "offline",
+    "human": "unattended",
+    "memory": "on",
+    "sandbox": "local",
+    "judge": "off",
+    "consolidate": "off",
+    "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/multi-agent-platform/.evaluation/workspaces",
+    "scenario_ids": [
+      "continuity-demo"
+    ],
+    "finished_at": "2026-11-23T04:19:33.782295+00:00"
+  },
+  "summary": {
+    "goal": {
+      "assigned": 2,
+      "execution_succeeded": 2,
+      "execution_success_rate": 1.0,
+      "confirmed_completed": 2,
+      "confirmed_completion_rate": 1.0,
+      "acceptance": {
+        "passed": 2,
+        "failed": 0,
+        "unjudged": 0,
+        "error": 0
+      },
+      "blocked": 0
+    },
+    "subtask": {
+      "assigned": 0,
+      "execution_succeeded": 0,
+      "execution_success_rate": null,
+      "confirmed_completed": 0,
+      "confirmed_completion_rate": null,
+      "acceptance": {
+        "passed": 0,
+        "failed": 0,
+        "unjudged": 0,
+        "error": 0
+      },
+      "blocked": 0
+    },
+    "execution_wall_ms": 254,
+    "active_ms_by_agent": {
+      "continuity-demo/lead": 2
+    },
+    "note": "Completion denominator includes unjudged, review errors and blocked goals.",
+    "execution_failure_modes": {}
+  },
+  "tokens": {
+    "execution": {
+      "prompt_tokens": 5,
+      "completion_tokens": 5
+    }
+  },
+  "overhead_ms": {},
+  "scenarios": [
+    {
+      "scenario_id": "continuity-demo",
+      "run_id": "run-45e3f69eba3a4a57",
+      "mode": "offline",
+      "human_mode": "unattended",
+      "memory_enabled": true,
+      "model": {
+        "name": "offline-script",
+        "sandbox_mode": "local",
+        "sandbox_root": "/Users/yiyang/PycharmProjects/PythonProject2/multi-agent-platform/.evaluation/workspaces/run-45e3f69eba3a4a57/d9135978",
+        "temperature": 0.7,
+        "max_tokens": 8192,
+        "timeout_s": 60,
+        "review_temperature": 0,
+        "consolidation_temperature": 0,
+        "spec_overrides": {
+          "max_steps": 40,
+          "deadline_s": 600
+        }
+      },
+      "status": "completed",
+      "records": [
+        {
+          "task_key": "first",
+          "task_id": "run-45e3f69eba3a4a57-continuity-demo-1",
+          "agent_id": "lead",
+          "kind": "goal",
+          "prompt": "Write notes.txt containing first task.",
+          "execution_ok": true,
+          "stop_reason": "final_answer",
+          "output": "Created notes.txt.",
+          "wall_ms": 127,
+          "active_ms": 1,
+          "artifacts": "artifacts/first",
+          "acceptance_status": "passed",
+          "checks": [
+            {
+              "id": "check-1",
+              "status": "passed",
+              "kind": "rule",
+              "check": {
+                "type": "file_contains",
+                "agent_id": "lead",
+                "path": "notes.txt",
+                "text": "first task"
+              },
+              "evidence": [
+                "lead/notes.txt"
+              ]
+            }
+          ],
+          "review": [],
+          "consolidation": {
+            "status": "disabled",
+            "added": []
+          }
+        },
+        {
+          "task_key": "second",
+          "task_id": "run-45e3f69eba3a4a57-continuity-demo-2",
+          "agent_id": "lead",
+          "kind": "goal",
+          "prompt": "Read the existing notes.txt and append second task, keeping the first line.",
+          "execution_ok": true,
+          "stop_reason": "final_answer",
+          "output": "Updated the existing notes.txt.",
+          "wall_ms": 127,
+          "active_ms": 1,
+          "artifacts": "artifacts/second",
+          "acceptance_status": "passed",
+          "checks": [
+            {
+              "id": "check-1",
+              "status": "passed",
+              "kind": "rule",
+              "check": {
+                "type": "file_contains",
+                "agent_id": "lead",
+                "path": "notes.txt",
+                "text": "first task\nsecond task"
+              },
+              "evidence": [
+                "lead/notes.txt"
+              ]
+            }
+          ],
+          "review": [],
+          "consolidation": {
+            "status": "disabled",
+            "added": []
+          }
+        }
+      ],
+      "memory_before": {
+        "lead": 0
+      },
+      "summary": {
+        "goal": {
+          "assigned": 2,
+          "execution_succeeded": 2,
+          "execution_success_rate": 1.0,
+          "confirmed_completed": 2,
+          "confirmed_completion_rate": 1.0,
+          "acceptance": {
+            "passed": 2,
+            "failed": 0,
+            "unjudged": 0,
+            "error": 0
+          },
+          "blocked": 0
+        },
+        "subtask": {
+          "assigned": 0,
+          "execution_succeeded": 0,
+          "execution_success_rate": null,
+          "confirmed_completed": 0,
+          "confirmed_completion_rate": null,
+          "acceptance": {
+            "passed": 0,
+            "failed": 0,
+            "unjudged": 0,
+            "error": 0
+          },
+          "blocked": 0
+        },
+        "execution_wall_ms": 254,
+        "active_ms_by_agent": {
+          "lead": 2
+        },
+        "note": "Completion denominator includes unjudged, review errors and blocked goals.",
+        "execution_failure_modes": {}
+      },
+      "tokens": {
+        "execution": {
+          "prompt_tokens": 5,
+          "completion_tokens": 5
+        }
+      },
+      "overhead_ms": {},
+      "memory_after": {
+        "lead": 0
+      }
+    }
+  ]
+}

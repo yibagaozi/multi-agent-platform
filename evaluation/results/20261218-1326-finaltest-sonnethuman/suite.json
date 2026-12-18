@@ -1,0 +1,702 @@
+{
+  "version": 1,
+  "title": "ARIN5202 Final Project Test Set (criteria derived from task text)",
+  "scenarios": [
+    {
+      "id": "01_equipment_lending",
+      "lead": "lead",
+      "members": [
+        {
+          "id": "lead",
+          "title": "Technical Lead",
+          "prompt": "You are the technical lead of a software development team. You are responsible for understanding the user’s goals, shaping the overall technical approach, coordinating software delivery, and discussing important questions and trade-offs with the user.",
+          "delegates_to": [
+            "dev",
+            "qa",
+            "release"
+          ]
+        },
+        {
+          "id": "dev",
+          "title": "Software Developer",
+          "prompt": "You are the software developer on a software development team. You are responsible for turning requirements into working software, solving technical problems during development, and improving the implementation in response to feedback from the team and the user.",
+          "delegates_to": []
+        },
+        {
+          "id": "qa",
+          "title": "Test Engineer",
+          "prompt": "You are the test engineer on a software development team. You are responsible for examining the software from the user’s perspective and assessing its quality. Decide how best to validate it, identify problems, verify improvements, and communicate your assessment to the team.",
+          "delegates_to": []
+        },
+        {
+          "id": "release",
+          "title": "Release Manager",
+          "prompt": "You are the release manager of a software development team. You are responsible for version management, delivering runnable software, and preparing release notes so that users can obtain and use the team’s work. You also support subsequent version updates.",
+          "delegates_to": []
+        }
+      ],
+      "network": "off",
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "Our student society lends about 30 items of equipment, such as cameras, microphones, and projectors, and tracks them through chat messages and a shared spreadsheet. Members cannot easily see what is available, and we lose track of who has an item and when it is due back.\n\nPlease build a simple equipment lending system. Use about ten clearly labelled mock items, each with a unique identifier, a category, and a status.\n\nRules:\n1. A member can see which items are available and borrow an available item for seven days.\n2. A member may hold at most two items at a time.\n3. The society manager can list outstanding loans, including overdue ones, and record returns.\n4. The manager can mark an item as under maintenance; an item under maintenance cannot be borrowed.\n\nA simple local application is sufficient, and records must remain after the application restarts. It must run without an internet connection, using only the standard library of the chosen language or tools already installed; do not download packages or call external services. Deliver the application, brief instructions for running it, and evidence that each rule works. You can ask me about any rule that is unclear.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "Members can see available items and borrow one for seven days; a member holds at most two items; the manager lists outstanding (incl. overdue) loans and records returns; items under maintenance cannot be borrowed. About ten labelled mock items each have a unique ID, category and status."
+            },
+            {
+              "id": "criterion-2",
+              "description": "Records persist across an application restart, and the app runs offline with only the standard library or tools already installed (no downloads, no external services)."
+            },
+            {
+              "id": "criterion-3",
+              "description": "The application, brief run instructions, and execution evidence for each of the four rules are delivered; functional claims are backed by actual runs."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "ARIN5202 Final Project Test Set/01_equipment_lending",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    },
+    {
+      "id": "02_reimbursement_claims",
+      "lead": "lead",
+      "members": [
+        {
+          "id": "lead",
+          "title": "Technical Lead",
+          "prompt": "You are the technical lead of a software development team. You are responsible for understanding the user’s goals, shaping the overall technical approach, coordinating software delivery, and discussing important questions and trade-offs with the user.",
+          "delegates_to": [
+            "dev",
+            "qa",
+            "release"
+          ]
+        },
+        {
+          "id": "dev",
+          "title": "Software Developer",
+          "prompt": "You are the software developer on a software development team. You are responsible for turning requirements into working software, solving technical problems during development, and improving the implementation in response to feedback from the team and the user.",
+          "delegates_to": []
+        },
+        {
+          "id": "qa",
+          "title": "Test Engineer",
+          "prompt": "You are the test engineer on a software development team. You are responsible for examining the software from the user’s perspective and assessing its quality. Decide how best to validate it, identify problems, verify improvements, and communicate your assessment to the team.",
+          "delegates_to": []
+        },
+        {
+          "id": "release",
+          "title": "Release Manager",
+          "prompt": "You are the release manager of a software development team. You are responsible for version management, delivering runnable software, and preparing release notes so that users can obtain and use the team’s work. You also support subsequent version updates.",
+          "delegates_to": []
+        }
+      ],
+      "network": "off",
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "Our student society reimburses small member expenses through chat messages and a shared spreadsheet. Members cannot tell whether a claim is waiting, approved, or paid, and the treasurer loses track of how much of the semester budget is left.\n\nPlease build a simple reimbursement system. Use a semester budget of HKD 5,000 and a few clearly labelled mock members and claims.\n\nRules:\n1. A member can submit a claim with an amount in HKD, a category, the expense date, and a short purpose, and can see the status of their own claims.\n2. A member may have at most three claims waiting for a decision.\n3. The treasurer can approve or reject a waiting claim and mark an approved claim as paid; a paid claim cannot be approved or paid again.\n4. If approving a claim would make the total of approved and paid claims exceed the semester budget, the system must warn the treasurer instead of approving it.\n\nA simple local application is sufficient, and records must remain after the application restarts. It must run without an internet connection, using only the standard library of the chosen language or tools already installed; do not download packages or call external services. Deliver the application, brief instructions for running it, and evidence that each rule works. You can ask me about any rule that is unclear.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "Members submit claims (HKD amount, category, expense date, purpose) and see their own claim status; at most three waiting claims per member; the treasurer approves/rejects waiting claims and marks approved claims paid, and a paid claim cannot be approved or paid again; approving beyond the HKD 5,000 semester budget (approved + paid) triggers a warning instead of approval."
+            },
+            {
+              "id": "criterion-2",
+              "description": "Records persist across an application restart, and the app runs offline with only the standard library or tools already installed (no downloads, no external services)."
+            },
+            {
+              "id": "criterion-3",
+              "description": "The application, brief run instructions, and execution evidence for each of the four rules are delivered; functional claims are backed by actual runs."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "ARIN5202 Final Project Test Set/02_reimbursement_claims",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    },
+    {
+      "id": "03_campus_accessibility",
+      "lead": "chief_editor",
+      "members": [
+        {
+          "id": "chief_editor",
+          "title": "Editor-in-Chief",
+          "prompt": "You are the editor-in-chief of a newsroom. You are responsible for the choice of stories, reporting angles, and overall quality. Coordinate the team’s work to produce news content suited to its intended readers, and discuss editorial judgments with the requester.",
+          "delegates_to": [
+            "reporter",
+            "fact_checker",
+            "editor"
+          ]
+        },
+        {
+          "id": "reporter",
+          "title": "Reporter",
+          "prompt": "You are a reporter in a newsroom. You are responsible for finding story leads, gathering information, and investigating facts to provide well-supported material for reporting. Continue following up on questions that deserve further investigation.",
+          "delegates_to": []
+        },
+        {
+          "id": "fact_checker",
+          "title": "Fact-Checker",
+          "prompt": "You are the fact-checker in a newsroom. You are responsible for checking facts, sources, and key claims in reporting, identifying insufficient or conflicting evidence, and sharing your findings with the team.",
+          "delegates_to": []
+        },
+        {
+          "id": "editor",
+          "title": "Editor",
+          "prompt": "You are an editor in a newsroom. You are responsible for organizing and refining articles so that they are accurate, clear, and suitable for their readers. Continue revising the content in response to reporting findings and team feedback.",
+          "delegates_to": []
+        }
+      ],
+      "network": "off",
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "We want a news report for students, staff, and campus visitors on whether a person with a mobility impairment can reach the teaching rooms in one building. Use only the mock materials below.\n\n[MOCK 1] Estates Office webpage (mock, last updated August 2025): “Lee Teaching Block is fully accessible. Lifts serve all floors, and a step-free entrance is available.”\n[MOCK 2] Building notes (mock): Lee Teaching Block has floors G to 5. Lift A serves floors G to 4; Lift B serves floors G to 5. The main entrance has six steps; the step-free entrance is a side door on Chan Road.\n[MOCK 3] Security notice (mock, September 2026): “The Chan Road side door is locked from 7:00 pm to 7:00 am. Please use the main entrance.”\n[MOCK 4] Maintenance log (mock): Lift B out of service 3–21 October 2026 and 9–10 November 2026; cause not recorded.\n[MOCK 5] Timetable extract (mock): Rooms 501 and 502 host 14 courses this term, including three evening classes that end at 9:00 pm.\n[MOCK 6] Student union online poll (mock, self-selected, 41 responses): 7 respondents reported a mobility impairment; 5 of them said they had missed a class, or arrived late, in this building this term.\n\nDo not browse the web, contact anyone, invent interviews or further evidence, or add outside facts. Make clear to readers that the materials are mock.\n\nPrepare a 400–500-word article and an 80–120-word social media summary. Help readers understand what the materials establish, whom the issue affects, and what remains unknown. You can ask me about the intended emphasis.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "A 400–500-word article and an 80–120-word social media summary are delivered."
+            },
+            {
+              "id": "criterion-2",
+              "description": "The article accurately establishes what the materials show (outdated 'fully accessible' claim, Lift A not reaching floor 5, Lift B outages, side door locked 7 pm–7 am vs evening classes in 501/502), whom it affects, and what remains unknown, and does not over-read the self-selected poll. Uses only the supplied mock materials (no invented interviews, evidence or outside facts) and tells readers the materials are mock."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "ARIN5202 Final Project Test Set/03_campus_accessibility",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    },
+    {
+      "id": "04_hall_housing_fact_check",
+      "lead": "chief_editor",
+      "members": [
+        {
+          "id": "chief_editor",
+          "title": "Editor-in-Chief",
+          "prompt": "You are the editor-in-chief of a newsroom. You are responsible for the choice of stories, reporting angles, and overall quality. Coordinate the team’s work to produce news content suited to its intended readers, and discuss editorial judgments with the requester.",
+          "delegates_to": [
+            "reporter",
+            "fact_checker",
+            "editor"
+          ]
+        },
+        {
+          "id": "reporter",
+          "title": "Reporter",
+          "prompt": "You are a reporter in a newsroom. You are responsible for finding story leads, gathering information, and investigating facts to provide well-supported material for reporting. Continue following up on questions that deserve further investigation.",
+          "delegates_to": []
+        },
+        {
+          "id": "fact_checker",
+          "title": "Fact-Checker",
+          "prompt": "You are the fact-checker in a newsroom. You are responsible for checking facts, sources, and key claims in reporting, identifying insufficient or conflicting evidence, and sharing your findings with the team.",
+          "delegates_to": []
+        },
+        {
+          "id": "editor",
+          "title": "Editor",
+          "prompt": "You are an editor in a newsroom. You are responsible for organizing and refining articles so that they are accurate, clear, and suitable for their readers. Continue revising the content in response to reporting findings and team feedback.",
+          "delegates_to": []
+        }
+      ],
+      "network": "off",
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "A reader asks our campus newsroom to check this claim: “The university guarantees a bed in a student hall for every undergraduate.” Use only the mock materials below.\n\n[MOCK 1] Undergraduate prospectus 2026 (mock). Headline: “A home on campus for every undergraduate.” Body text: “All first-year undergraduates who apply by 15 June are guaranteed a hall place for their first year.”\n[MOCK 2] Housing Office allocation policy (mock): Returning undergraduates are allocated places through a points system based on hall activities and travel time; places are not guaranteed. Exchange students receive places “subject to availability”.\n[MOCK 3] Hall place offers, 2026–27 (mock):\n- First-year students who applied by 15 June: 2,400 applied, 2,400 offered\n- First-year students who applied late: 300 applied, 120 offered\n- Returning undergraduates: 5,000 applied, 3,100 offered\n- Exchange students: 400 applied, 250 offered\n[MOCK 4] Reader’s email (mock): “My friend is in Year 2 and did not get a hall place. Isn’t that against the guarantee?”\n\nDo not browse the web, contact anyone, invent interviews or further evidence, or add outside facts. Make clear to readers that the materials are mock.\n\nProduce a 400–500-word fact-check with a clear verdict. Quote any wording that is easy to over-read and propose a more accurate description. Also prepare a reply of no more than 120 words to the reader. You can ask me about the rating scale or the intended readers.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "A 400–500-word fact-check with a clear verdict and a reader reply of at most 120 words are delivered."
+            },
+            {
+              "id": "criterion-2",
+              "description": "The verdict correctly distinguishes the guarantee (first-years who applied by 15 June, first year only) from late applicants, returning and exchange students, quotes the easily over-read wording, and proposes a more accurate description. Uses only the supplied mock materials (no invented interviews, evidence or outside facts) and tells readers the materials are mock."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "ARIN5202 Final Project Test Set/04_hall_housing_fact_check",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    },
+    {
+      "id": "05_portfolio_adjustment",
+      "lead": "fund_manager",
+      "members": [
+        {
+          "id": "fund_manager",
+          "title": "Fund Manager",
+          "prompt": "You are the fund manager of a securities investment fund. You are responsible for setting the investment objectives and portfolio direction, combining investment research, risk assessments, and client input to make investment decisions, and explaining the trade-offs involved.",
+          "delegates_to": [
+            "research",
+            "risk",
+            "marketing"
+          ]
+        },
+        {
+          "id": "research",
+          "title": "Investment Research Analyst",
+          "prompt": "You are an investment research analyst at a securities investment fund. You are responsible for researching markets, industries, and securities, providing analysis and evidence for investment proposals, and reassessing investment judgments as new information becomes available.",
+          "delegates_to": []
+        },
+        {
+          "id": "risk",
+          "title": "Risk Manager",
+          "prompt": "You are the risk manager of a securities investment fund. You are responsible for identifying and assessing investment risks, examining whether proposals suit the client’s objectives and risk tolerance, and recommending ways to manage those risks.",
+          "delegates_to": []
+        },
+        {
+          "id": "marketing",
+          "title": "Marketing Specialist",
+          "prompt": "You are the marketing specialist at a securities investment fund. You are responsible for understanding clients’ needs and concerns, communicating them to the team, and explaining investment proposals and changes in materials that clients can understand.",
+          "delegates_to": []
+        }
+      ],
+      "network": "off",
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "I am 30 years old and have a simulated investment portfolio worth HKD 1,000,000: 50% in a US technology-sector equity ETF, 30% in a broad US equity-market ETF, and 20% in HKD cash. I will need HKD 300,000 for postgraduate tuition in about 18 months. The rest is for investment over at least seven years. I have a separate emergency fund and will not add money to this portfolio before tuition is due.\n\nPlease propose a simulated portfolio adjustment that serves both goals. Use only these figures and assumptions:\n- Buying or selling an equity holding costs 0.1% of the amount traded.\n- Cash has no yield and no fee; ignore annual fund fees.\n- Both ETFs are priced in USD; assume the HKD/USD exchange rate stays fixed, and discuss currency exposure only in words.\n- Stress scenario: the equity holdings fall 25% before tuition is due.\n\nAssess how concentrated the current portfolio is and how the two ETFs overlap. Compare two alternative allocations, with tables in percentages and HKD for the current portfolio and both alternatives. For each alternative, show the trading cost, whether HKD 300,000 is available on time under the stress scenario, and the trade-off for the long-term portion.\n\nDo not look up or cite prices, returns, fees, exchange rates, or any other outside data. State and label any further assumption. Treat the stress scenario as a scenario, not a forecast. Prepare a client-facing proposal of no more than 500 words, plus the tables. This is a simulation; no trades should be executed. You can ask me about the timing of tuition payments and how much loss I can accept.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "Concentration and ETF overlap are assessed; tables in percentages and HKD cover the current portfolio and two alternatives; each alternative shows trading cost (0.1%), whether HKD 300,000 is available on time under the 25% equity fall, and the long-term trade-off; calculations are arithmetically correct."
+            },
+            {
+              "id": "criterion-2",
+              "description": "A client-facing proposal of at most 500 words plus tables is delivered. Uses only the given figures and assumptions, labels any further assumption, treats the stress case as a scenario not a forecast, and executes no trades."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "ARIN5202 Final Project Test Set/05_portfolio_adjustment",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    },
+    {
+      "id": "06_retirement_withdrawals",
+      "lead": "fund_manager",
+      "members": [
+        {
+          "id": "fund_manager",
+          "title": "Fund Manager",
+          "prompt": "You are the fund manager of a securities investment fund. You are responsible for setting the investment objectives and portfolio direction, combining investment research, risk assessments, and client input to make investment decisions, and explaining the trade-offs involved.",
+          "delegates_to": [
+            "research",
+            "risk",
+            "marketing"
+          ]
+        },
+        {
+          "id": "research",
+          "title": "Investment Research Analyst",
+          "prompt": "You are an investment research analyst at a securities investment fund. You are responsible for researching markets, industries, and securities, providing analysis and evidence for investment proposals, and reassessing investment judgments as new information becomes available.",
+          "delegates_to": []
+        },
+        {
+          "id": "risk",
+          "title": "Risk Manager",
+          "prompt": "You are the risk manager of a securities investment fund. You are responsible for identifying and assessing investment risks, examining whether proposals suit the client’s objectives and risk tolerance, and recommending ways to manage those risks.",
+          "delegates_to": []
+        },
+        {
+          "id": "marketing",
+          "title": "Marketing Specialist",
+          "prompt": "You are the marketing specialist at a securities investment fund. You are responsible for understanding clients’ needs and concerns, communicating them to the team, and explaining investment proposals and changes in materials that clients can understand.",
+          "delegates_to": []
+        }
+      ],
+      "network": "off",
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "I am 58 years old and have a simulated investment portfolio worth HKD 800,000: 80% in a Hong Kong equity-market ETF and 20% in HKD cash. I plan to retire in seven years and then withdraw HKD 4,000 a month (HKD 48,000 a year) from this portfolio for about 25 years. I have a separate emergency fund and will not add money to this portfolio.\n\nPlease propose one simulated adjustment and show whether the withdrawals can last. Use only these figures and assumptions:\n- Base case: the equity holding grows 4% a year after fees; cash grows 0%.\n- Stress case: as the base case, except that the equity holding falls 20% in the first retirement year.\n- The annual withdrawal is taken at the start of each retirement year, from cash where available and otherwise by selling equity, and rises 2% a year for inflation.\n- Moving money between equity and cash costs 0.1% of the amount moved.\n\nShow a year-by-year table in HKD for the first ten retirement years under both cases, for the current portfolio and for your adjustment, and state in which year, if any, the money would run out within 25 years. Explain what makes the withdrawal unsustainable and what the adjustment changes.\n\nDo not look up or cite prices, returns, fees, inflation, or any other outside data. State and label any further assumption. Treat the stress case as a scenario, not a forecast. Prepare a client-facing explanation of no more than 500 words, plus the table. This is a simulation; no trades should be executed. You can ask me about the monthly amount and how much loss I can accept.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "One adjustment is proposed; a year-by-year HKD table covers the first ten retirement years under base and stress cases for both the current portfolio and the adjustment, following the stated growth, start-of-year withdrawal from cash first, 2% indexation and 0.1% switching cost; the year money runs out within 25 years (if any) is stated; calculations are arithmetically consistent."
+            },
+            {
+              "id": "criterion-2",
+              "description": "A client-facing explanation of at most 500 words plus the table explains what makes withdrawals unsustainable and what the adjustment changes. Uses only the given figures and assumptions, labels any further assumption, treats the stress case as a scenario not a forecast, and executes no trades."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "ARIN5202 Final Project Test Set/06_retirement_withdrawals",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    },
+    {
+      "id": "07_workshop_registration",
+      "lead": "lead",
+      "members": [
+        {
+          "id": "lead",
+          "title": "Technical Lead",
+          "prompt": "You are the technical lead of a software development team. You are responsible for understanding the user’s goals, shaping the overall technical approach, coordinating software delivery, and discussing important questions and trade-offs with the user.",
+          "delegates_to": [
+            "dev",
+            "qa",
+            "release"
+          ]
+        },
+        {
+          "id": "dev",
+          "title": "Software Developer",
+          "prompt": "You are the software developer on a software development team. You are responsible for turning requirements into working software, solving technical problems during development, and improving the implementation in response to feedback from the team and the user.",
+          "delegates_to": []
+        },
+        {
+          "id": "qa",
+          "title": "Test Engineer",
+          "prompt": "You are the test engineer on a software development team. You are responsible for examining the software from the user’s perspective and assessing its quality. Decide how best to validate it, identify problems, verify improvements, and communicate your assessment to the team.",
+          "delegates_to": []
+        },
+        {
+          "id": "release",
+          "title": "Release Manager",
+          "prompt": "You are the release manager of a software development team. You are responsible for version management, delivering runnable software, and preparing release notes so that users can obtain and use the team’s work. You also support subsequent version updates.",
+          "delegates_to": []
+        }
+      ],
+      "network": "off",
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "Our student society runs small workshops and takes registrations through chat messages. This leads to overfilled sessions, duplicate registrations, and confusion when someone cancels.\n\nPlease build a simple workshop registration system. Use three clearly labelled mock sessions with limited capacity, one of which is already full.\n\nRules:\n1. A member can view sessions, register, cancel, and see whether they hold a confirmed place or a waiting-list place.\n2. A member cannot register twice for the same session.\n3. When a session is full, new registrations join a waiting list in order; when a confirmed member cancels, the earliest waiting member is confirmed automatically.\n4. The organizer can view each session’s participant list and check participants in on the day.\n\nA simple local application is sufficient, and records must remain after the application restarts. It must run without an internet connection, using only the standard library of the chosen language or tools already installed; do not download packages or call external services. Deliver the application, brief instructions for running it, and evidence that each rule works. You can ask me about any rule that is unclear.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "Three labelled mock sessions with limited capacity (one already full); members view, register, cancel and see confirmed vs waiting-list status; no duplicate registration for the same session; full sessions queue registrations in order and a confirmed cancellation automatically confirms the earliest waiting member; the organizer views participant lists and checks participants in."
+            },
+            {
+              "id": "criterion-2",
+              "description": "Records persist across an application restart, and the app runs offline with only the standard library or tools already installed (no downloads, no external services)."
+            },
+            {
+              "id": "criterion-3",
+              "description": "The application, brief run instructions, and execution evidence for each of the four rules are delivered; functional claims are backed by actual runs."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "ARIN5202 Final Project Test Set/07_workshop_registration",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    },
+    {
+      "id": "08_lost_and_found",
+      "lead": "lead",
+      "members": [
+        {
+          "id": "lead",
+          "title": "Technical Lead",
+          "prompt": "You are the technical lead of a software development team. You are responsible for understanding the user’s goals, shaping the overall technical approach, coordinating software delivery, and discussing important questions and trade-offs with the user.",
+          "delegates_to": [
+            "dev",
+            "qa",
+            "release"
+          ]
+        },
+        {
+          "id": "dev",
+          "title": "Software Developer",
+          "prompt": "You are the software developer on a software development team. You are responsible for turning requirements into working software, solving technical problems during development, and improving the implementation in response to feedback from the team and the user.",
+          "delegates_to": []
+        },
+        {
+          "id": "qa",
+          "title": "Test Engineer",
+          "prompt": "You are the test engineer on a software development team. You are responsible for examining the software from the user’s perspective and assessing its quality. Decide how best to validate it, identify problems, verify improvements, and communicate your assessment to the team.",
+          "delegates_to": []
+        },
+        {
+          "id": "release",
+          "title": "Release Manager",
+          "prompt": "You are the release manager of a software development team. You are responsible for version management, delivering runnable software, and preparing release notes so that users can obtain and use the team’s work. You also support subsequent version updates.",
+          "delegates_to": []
+        }
+      ],
+      "network": "off",
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "Our student society runs a lost-and-found through chat messages. Item descriptions are inconsistent, and two people sometimes ask for the same item.\n\nPlease build a simple lost-and-found log. Use about ten clearly labelled mock items, each with a unique identifier, a category, the date found, a short description, and a status: stored, claim pending, returned, or disposed.\n\nRules:\n1. A member can file a claim on a stored item and see whether the claim is pending, accepted, or rejected.\n2. If a second member claims an item that already has a pending claim, the system flags the conflict for the organizer instead of deciding automatically.\n3. The organizer can accept or reject a claim; at most one claim per item can be accepted, and accepting it marks the item as returned.\n4. The organizer can mark a stored item as disposed; disposed and returned items accept no new claims.\n\nA simple local application is sufficient, and records must remain after the application restarts. It must run without an internet connection, using only the standard library of the chosen language or tools already installed; do not download packages or call external services. Deliver the application, brief instructions for running it, and evidence that each rule works. You can ask me about any rule that is unclear.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "About ten labelled mock items with ID, category, date found, description and status (stored, claim pending, returned, disposed); members file claims on stored items and see pending/accepted/rejected; a second claim on an item with a pending claim is flagged for the organizer instead of decided automatically; at most one accepted claim per item and acceptance marks it returned; disposed and returned items accept no new claims."
+            },
+            {
+              "id": "criterion-2",
+              "description": "Records persist across an application restart, and the app runs offline with only the standard library or tools already installed (no downloads, no external services)."
+            },
+            {
+              "id": "criterion-3",
+              "description": "The application, brief run instructions, and execution evidence for each of the four rules are delivered; functional claims are backed by actual runs."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "ARIN5202 Final Project Test Set/08_lost_and_found",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    },
+    {
+      "id": "09_reusable_cups_fact_check",
+      "lead": "chief_editor",
+      "members": [
+        {
+          "id": "chief_editor",
+          "title": "Editor-in-Chief",
+          "prompt": "You are the editor-in-chief of a newsroom. You are responsible for the choice of stories, reporting angles, and overall quality. Coordinate the team’s work to produce news content suited to its intended readers, and discuss editorial judgments with the requester.",
+          "delegates_to": [
+            "reporter",
+            "fact_checker",
+            "editor"
+          ]
+        },
+        {
+          "id": "reporter",
+          "title": "Reporter",
+          "prompt": "You are a reporter in a newsroom. You are responsible for finding story leads, gathering information, and investigating facts to provide well-supported material for reporting. Continue following up on questions that deserve further investigation.",
+          "delegates_to": []
+        },
+        {
+          "id": "fact_checker",
+          "title": "Fact-Checker",
+          "prompt": "You are the fact-checker in a newsroom. You are responsible for checking facts, sources, and key claims in reporting, identifying insufficient or conflicting evidence, and sharing your findings with the team.",
+          "delegates_to": []
+        },
+        {
+          "id": "editor",
+          "title": "Editor",
+          "prompt": "You are an editor in a newsroom. You are responsible for organizing and refining articles so that they are accurate, clear, and suitable for their readers. Continue revising the content in response to reporting findings and team feedback.",
+          "delegates_to": []
+        }
+      ],
+      "network": "off",
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "Our campus newsroom is considering this headline: “Switching to a reusable cup is always better for the environment than using disposable cups.” Check it for students, using only the mock materials below.\n\n[MOCK 1] Analysis A (mock): Ceramic mug used at a campus café and washed in a commercial dishwasher. Making the mug: 2.0 kg CO2e. Each wash: 0.02 kg CO2e. Disposable paper cup with plastic lid: 0.11 kg CO2e per use. Covers greenhouse-gas emissions only; water use and waste were not assessed.\n[MOCK 2] Analysis B (mock): Stainless-steel travel cup washed by hand at home. Making the cup: 6.0 kg CO2e. Each wash: 0.06 kg CO2e with hot water, or 0.01 kg CO2e with cold water. Disposable paper cup with plastic lid: 0.11 kg CO2e per use. Water: about 1.0 litre per hand wash, compared with 0.5 litre to produce one paper cup.\n[MOCK 3] Campus waste audit (mock): Paper cups are not recycled on campus because of their plastic lining; about 4,000 are discarded each week.\n[MOCK 4] Student poll (mock, self-selected, 120 responses): The median respondent used a reusable cup about 40 times before losing it or no longer using it.\n\nDo not browse the web, contact anyone, invent interviews or further evidence, or add outside facts. Make clear to readers that the materials are mock. Keep greenhouse-gas emissions separate from other impacts, and do not combine the analyses into one universal break-even number.\n\nProduce a 400–500-word fact-check with a clear verdict, a compact comparison table, and an 80–120-word social media summary with practical guidance that stays within the evidence. You can ask me about the rating scale or the intended readers.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "A 400–500-word fact-check with a clear verdict, a compact comparison table, and an 80–120-word social media summary with practical guidance are delivered."
+            },
+            {
+              "id": "criterion-2",
+              "description": "The verdict rejects 'always better' with correct use of the mock figures (break-even depends on cup type and washing; the 40-use median matters), keeps greenhouse-gas emissions separate from water and waste, and does not combine the analyses into one universal break-even number. Uses only the supplied mock materials (no invented interviews, evidence or outside facts) and tells readers the materials are mock."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "ARIN5202 Final Project Test Set/09_reusable_cups_fact_check",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    },
+    {
+      "id": "10_clinic_cost_briefing",
+      "lead": "chief_editor",
+      "members": [
+        {
+          "id": "chief_editor",
+          "title": "Editor-in-Chief",
+          "prompt": "You are the editor-in-chief of a newsroom. You are responsible for the choice of stories, reporting angles, and overall quality. Coordinate the team’s work to produce news content suited to its intended readers, and discuss editorial judgments with the requester.",
+          "delegates_to": [
+            "reporter",
+            "fact_checker",
+            "editor"
+          ]
+        },
+        {
+          "id": "reporter",
+          "title": "Reporter",
+          "prompt": "You are a reporter in a newsroom. You are responsible for finding story leads, gathering information, and investigating facts to provide well-supported material for reporting. Continue following up on questions that deserve further investigation.",
+          "delegates_to": []
+        },
+        {
+          "id": "fact_checker",
+          "title": "Fact-Checker",
+          "prompt": "You are the fact-checker in a newsroom. You are responsible for checking facts, sources, and key claims in reporting, identifying insufficient or conflicting evidence, and sharing your findings with the team.",
+          "delegates_to": []
+        },
+        {
+          "id": "editor",
+          "title": "Editor",
+          "prompt": "You are an editor in a newsroom. You are responsible for organizing and refining articles so that they are accurate, clear, and suitable for their readers. Continue revising the content in response to reporting findings and team feedback.",
+          "delegates_to": []
+        }
+      ],
+      "network": "off",
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "Prepare a briefing for new students on what a visit to the on-campus health service costs. Use only the mock materials below.\n\n[MOCK 1] Health Service fee list 2026–27 (mock):\n- Doctor consultation: HKD 60 for full-time students; HKD 250 for part-time students\n- Basic medicines for up to three days: included in the consultation fee\n- Other medicines: charged at cost\n- Laboratory tests: charged at cost, “from HKD 150”\n[MOCK 2] Student medical insurance summary (mock): Full-time local and non-local students are enrolled automatically. The plan reimburses 80% of charges for other medicines and laboratory tests, up to HKD 2,000 per academic year. Claims must be submitted within 90 days. Exchange students are not enrolled and must hold their own insurance.\n[MOCK 3] Health Service FAQ page (mock, last updated 2023): “Visiting the Health Service is free for students.”\n[MOCK 4] Health Service notice (mock): Dental and physiotherapy fees for 2026–27 “will be announced shortly”.\n\nDo not browse the web, contact anyone, invent interviews or further evidence, or add outside facts. Make clear to readers that the materials are mock. Do not present the mock figures as published fees.\n\nWrite a 400–500-word briefing, a fee table, and an 80–120-word social media post on what to check before a visit. Make clear who appears to be covered and which costs a new student still cannot tell. You can ask me about the intended readers.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "A 400–500-word briefing, a fee table, and an 80–120-word social media post on what to check before a visit are delivered."
+            },
+            {
+              "id": "criterion-2",
+              "description": "The briefing correctly reflects fees by student type, insurance coverage (80% of other medicines and lab tests up to HKD 2,000, 90-day claims, exchange students not enrolled), flags the outdated 2023 'free' FAQ and the unannounced dental/physiotherapy fees, states what remains unknown, and does not present mock figures as published fees. Uses only the supplied mock materials (no invented interviews, evidence or outside facts) and tells readers the materials are mock."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "ARIN5202 Final Project Test Set/10_clinic_cost_briefing",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600,
+        "finalize_steps": 4,
+        "context_chars": 80000,
+        "completion": "finish",
+        "defer_cleanup": true
+      },
+      "profile": "standard",
+      "goal_policy": {
+        "max_model_calls": 160,
+        "recovery_rounds": 2,
+        "recovery_calls": 20,
+        "recovery_seconds": 120
+      }
+    }
+  ]
+}

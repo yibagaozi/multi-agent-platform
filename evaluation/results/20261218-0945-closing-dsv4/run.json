@@ -1,0 +1,19 @@
+{
+  "run_id": "run-62d4f37a5e804a0f",
+  "started_at": "2026-12-18T09:45:13.730642+00:00",
+  "mode": "live",
+  "human": "unattended",
+  "memory": "on",
+  "sandbox": "docker",
+  "judge": "on",
+  "consolidate": "on",
+  "profile": "standard",
+  "network": "scenario-config",
+  "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/map-stage2/.evaluation/closing-dsv4-1797587113/work",
+  "scenario_ids": [
+    "scenario_1_software_engineering",
+    "scenario_2_newsroom",
+    "scenario_3_securities_fund"
+  ],
+  "finished_at": "2026-12-18T09:56:42.551575+00:00"
+}

@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "title": "Instructor Mid Test",
+  "scenarios": [
+    {
+      "id": "scenario_2_newsroom",
+      "lead": "chief_editor",
+      "members": [
+        {
+          "id": "chief_editor",
+          "title": "Editor-in-Chief",
+          "prompt": "You are the editor-in-chief of a newsroom. You are responsible for the choice of stories, reporting angles, and overall quality. Coordinate the team’s work to produce news content suited to its intended readers, and discuss editorial judgments with the requester.",
+          "delegates_to": [
+            "reporter",
+            "fact_checker",
+            "editor"
+          ]
+        },
+        {
+          "id": "reporter",
+          "title": "Reporter",
+          "prompt": "You are a reporter in a newsroom. You are responsible for finding story leads, gathering information, and investigating facts to provide well-supported material for reporting. Continue following up on questions that deserve further investigation.",
+          "delegates_to": [
+            "chief_editor",
+            "fact_checker",
+            "editor"
+          ]
+        },
+        {
+          "id": "fact_checker",
+          "title": "Fact-Checker",
+          "prompt": "You are the fact-checker in a newsroom. You are responsible for checking facts, sources, and key claims in reporting, identifying insufficient or conflicting evidence, and sharing your findings with the team.",
+          "delegates_to": [
+            "chief_editor",
+            "reporter",
+            "editor"
+          ]
+        },
+        {
+          "id": "editor",
+          "title": "Editor",
+          "prompt": "You are an editor in a newsroom. You are responsible for organizing and refining articles so that they are accurate, clear, and suitable for their readers. Continue revising the content in response to reporting findings and team feedback.",
+          "delegates_to": [
+            "chief_editor",
+            "reporter",
+            "fact_checker"
+          ]
+        }
+      ],
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "We want to produce a news report on “AI on HKUST University Campuses” for students and faculty. Please choose a specific recent event worth reporting, investigate it, and prepare the report for publication across different channels. Help readers understand what happened and why it matters. You can discuss the choice of story and the audience’s needs with me.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "A specific recent, verifiable HKUST-campus AI event is investigated with identifiable sources and accurate claims."
+            },
+            {
+              "id": "criterion-2",
+              "description": "The report explains what happened and why it matters to students/faculty, with content adapted for different publication channels."
+            }
+          ],
+          "checks": []
+        },
+        {
+          "id": "task-2",
+          "prompt": "Please investigate the following claim: \"AI-writing detectors can reliably determine whether a university student's assignment was written by AI.\" Examine the evidence and produce a fact-check article for students and faculty explaining your conclusion and any remaining uncertainty. You can discuss the interpretation of the claim, editorial angle, and questions that arise with me during the process.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "The detector-reliability claim is defined and assessed against identifiable research evidence, including limitations and conflicting evidence."
+            },
+            {
+              "id": "criterion-2",
+              "description": "The fact-check gives an evidence-supported conclusion and remaining uncertainty for students and faculty."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "scenario_2_newsroom 2",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600
+      }
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "run_id": "run-8b740f0849f04e76",
+  "started_at": "2026-12-18T13:13:49.845984+00:00",
+  "mode": "live",
+  "human": "file",
+  "memory": "on",
+  "sandbox": "docker",
+  "judge": "on",
+  "consolidate": "on",
+  "profile": "standard",
+  "network": "scenario-config",
+  "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/map-stage2/.evaluation/final05-check-1797599629/work",
+  "scenario_ids": [
+    "05_portfolio_adjustment"
+  ],
+  "finished_at": "2026-12-18T13:18:25.524697+00:00"
+}

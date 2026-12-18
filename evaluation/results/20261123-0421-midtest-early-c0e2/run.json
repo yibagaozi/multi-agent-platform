@@ -1,0 +1,15 @@
+{
+  "run_id": "run-c0e203cc885f4431",
+  "started_at": "2026-11-23T04:21:31.254459+00:00",
+  "mode": "live",
+  "human": "unattended",
+  "memory": "on",
+  "sandbox": "docker",
+  "judge": "on",
+  "consolidate": "on",
+  "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/multi-agent-platform/.evaluation/workspaces",
+  "scenario_ids": [
+    "scenario_2_newsroom"
+  ],
+  "finished_at": "2026-11-23T05:07:31.566423+00:00"
+}

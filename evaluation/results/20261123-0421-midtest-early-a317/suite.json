@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "title": "Instructor Mid Test",
+  "scenarios": [
+    {
+      "id": "scenario_3_securities_fund",
+      "lead": "fund_manager",
+      "members": [
+        {
+          "id": "fund_manager",
+          "title": "Fund Manager",
+          "prompt": "You are the fund manager of a securities investment fund. You are responsible for setting the investment objectives and portfolio direction, combining investment research, risk assessments, and client input to make investment decisions, and explaining the trade-offs involved.",
+          "delegates_to": [
+            "research",
+            "risk",
+            "marketing"
+          ]
+        },
+        {
+          "id": "research",
+          "title": "Investment Research Analyst",
+          "prompt": "You are an investment research analyst at a securities investment fund. You are responsible for researching markets, industries, and securities, providing analysis and evidence for investment proposals, and reassessing investment judgments as new information becomes available.",
+          "delegates_to": [
+            "fund_manager",
+            "risk",
+            "marketing"
+          ]
+        },
+        {
+          "id": "risk",
+          "title": "Risk Manager",
+          "prompt": "You are the risk manager of a securities investment fund. You are responsible for identifying and assessing investment risks, examining whether proposals suit the client’s objectives and risk tolerance, and recommending ways to manage those risks.",
+          "delegates_to": [
+            "fund_manager",
+            "research",
+            "marketing"
+          ]
+        },
+        {
+          "id": "marketing",
+          "title": "Marketing Specialist",
+          "prompt": "You are the marketing specialist at a securities investment fund. You are responsible for understanding clients’ needs and concerns, communicating them to the team, and explaining investment proposals and changes in materials that clients can understand.",
+          "delegates_to": [
+            "fund_manager",
+            "research",
+            "risk"
+          ]
+        }
+      ],
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "I am 25 years old, have HKD 1,000,000, and would like to invest in US stocks. Please research and develop a simulated investment proposal for me, explain the reasons for the allocation and its risks, and prepare an introduction I can understand. You can ask me further questions about my investment objectives, time horizon, and risk preferences.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "The simulated US-stock allocation accounts for the HKD 1,000,000 client, their clarified objectives, horizon and risk preferences (or explicit unresolved assumptions)."
+            },
+            {
+              "id": "criterion-2",
+              "description": "Research supports allocation reasons; suitability, key risks and a client-understandable introduction are included. No real trades are required."
+            }
+          ],
+          "checks": []
+        },
+        {
+          "id": "task-2",
+          "prompt": "Taking an end-of-2026 perspective, prepare an analytical presentation for our fund team on the future of the semiconductor industry. Deliver it as HTML slides that can be opened and presented slide by slide in a browser. Develop your judgments through research and explain the investment implications and key risks. Decide the research scope, content structure, and presentation design yourselves. If you need to clarify the audience, analytical focus, or other information, you can discuss it with me during the process.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "The end-of-2026 semiconductor outlook uses dated research, distinguishes facts and forecasts, and explains investment implications and key risks."
+            },
+            {
+              "id": "criterion-2",
+              "description": "An HTML slide deck exists, with usable browser presentation/navigation; research scope and structure suit the fund team."
+            }
+          ],
+          "checks": [
+            {
+              "type": "file_exists",
+              "path": "**/*.html"
+            }
+          ]
+        }
+      ],
+      "source": "scenario_3_securities_fund 2",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600
+      }
+    }
+  ]
+}

@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "title": "Instructor Mid Test",
+  "scenarios": [
+    {
+      "id": "scenario_1_software_engineering",
+      "lead": "lead",
+      "members": [
+        {
+          "id": "lead",
+          "title": "Technical Lead",
+          "prompt": "You are the technical lead of a software development team. You are responsible for understanding the user’s goals, shaping the overall technical approach, coordinating software delivery, and discussing important questions and trade-offs with the user.",
+          "delegates_to": [
+            "dev",
+            "qa",
+            "release"
+          ]
+        },
+        {
+          "id": "dev",
+          "title": "Software Developer",
+          "prompt": "You are the software developer on a software development team. You are responsible for turning requirements into working software, solving technical problems during development, and improving the implementation in response to feedback from the team and the user.",
+          "delegates_to": [
+            "lead",
+            "qa",
+            "release"
+          ]
+        },
+        {
+          "id": "qa",
+          "title": "Test Engineer",
+          "prompt": "You are the test engineer on a software development team. You are responsible for examining the software from the user’s perspective and assessing its quality. Decide how best to validate it, identify problems, verify improvements, and communicate your assessment to the team.",
+          "delegates_to": [
+            "lead",
+            "dev",
+            "release"
+          ]
+        },
+        {
+          "id": "release",
+          "title": "Release Manager",
+          "prompt": "You are the release manager of a software development team. You are responsible for version management, delivering runnable software, and preparing release notes so that users can obtain and use the team’s work. You also support subsequent version updates.",
+          "delegates_to": [
+            "lead",
+            "dev",
+            "qa"
+          ]
+        }
+      ],
+      "tasks": [
+        {
+          "id": "task-1",
+          "prompt": "Our team currently manages meeting rooms using a shared spreadsheet. We often run into double bookings and records that are not updated after cancellations. Please build a usable meeting room booking system that makes it easy to check availability, book rooms, and cancel bookings. Show me what you have built and explain how to use it. If you need to understand how we work or need other information, you can ask me in the group.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "Availability, booking and cancellation work, including overlap prevention and consistent cancelled records."
+            },
+            {
+              "id": "criterion-2",
+              "description": "Runnable software and clear usage/demonstration instructions are delivered; functional claims have execution evidence."
+            }
+          ],
+          "checks": []
+        },
+        {
+          "id": "task-2",
+          "prompt": "Extend the meeting room booking system with an interactive dashboard for the person managing the rooms. For a selected date range, it should show how often each room is booked, the total time reserved, the busiest days and times, and how often bookings are cancelled. Use clear charts and summaries so the manager can identify heavily used and underused rooms and decide whether to change room allocation. Use the system's booking records; You can ask me about unclear requirements during development.",
+          "criteria": [
+            {
+              "id": "criterion-1",
+              "description": "The existing booking system is extended, and the dashboard uses its actual booking records."
+            },
+            {
+              "id": "criterion-2",
+              "description": "Date filtering, per-room booking frequency, reserved duration, busiest days/times and cancellations are shown with clear interactive charts/summaries."
+            }
+          ],
+          "checks": []
+        }
+      ],
+      "source": "scenario_1_software_engineering 2",
+      "spec_overrides": {
+        "max_steps": 40,
+        "deadline_s": 600
+      }
+    }
+  ]
+}

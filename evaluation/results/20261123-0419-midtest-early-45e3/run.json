@@ -1,0 +1,15 @@
+{
+  "run_id": "run-45e3f69eba3a4a57",
+  "started_at": "2026-11-23T04:19:33.199822+00:00",
+  "mode": "offline",
+  "human": "unattended",
+  "memory": "on",
+  "sandbox": "local",
+  "judge": "off",
+  "consolidate": "off",
+  "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/multi-agent-platform/.evaluation/workspaces",
+  "scenario_ids": [
+    "continuity-demo"
+  ],
+  "finished_at": "2026-11-23T04:19:33.782295+00:00"
+}

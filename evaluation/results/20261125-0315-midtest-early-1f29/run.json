@@ -1,0 +1,17 @@
+{
+  "run_id": "run-1f291fe78b2e46de",
+  "started_at": "2026-11-25T03:15:36.601631+00:00",
+  "mode": "live",
+  "human": "unattended",
+  "memory": "on",
+  "sandbox": "docker",
+  "judge": "on",
+  "consolidate": "on",
+  "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/multi-agent-platform/.evaluation/workspaces",
+  "scenario_ids": [
+    "scenario_1_software_engineering",
+    "scenario_2_newsroom",
+    "scenario_3_securities_fund"
+  ],
+  "finished_at": "2026-11-25T03:52:56.755986+00:00"
+}
