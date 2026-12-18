@@ -84,6 +84,9 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
             finally:
                 response.close()
     except requests.RequestException as exc:
+        # Tell the caller whether waiting and asking again could help: timeouts, dropped
+        # connections, rate limits and server errors can; a rejected request cannot.
+        exc.transient = _transient(exc)
         log(ok=False, error_type="network_error", output=exc)
         raise
 
@@ -104,6 +107,13 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
     event = log(output=message.get("content") or calls or f"[empty reply, finish_reason={finish}]",
                 tokens=usage)
     return LLMResponse(message, message.get("content"), calls, usage, event["duration_ms"], finish)
+
+
+def _transient(exc: requests.RequestException) -> bool:
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(exc, requests.HTTPError) and status is not None:
+        return status == 429 or status >= 500
+    return True
 
 
 def _collect(response: requests.Response, on_delta=None) -> tuple[dict, dict, str | None]:

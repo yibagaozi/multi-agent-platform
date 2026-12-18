@@ -390,6 +390,8 @@ team = Team(runtime, members=members, lead="lead",
 | `AgentSpec` | `context_chars` | `0` | Serialized request character cap for lazy progressive compaction (`0` disables compaction and `read_evidence`). Profiles set `80000` (`standard`) or `24000` (`classroom`). |
 | `AgentSpec` | `defer_cleanup` | `False` | Defers deletion of `.scratch/` and `.validation/` files created in the attempt until after delivery. |
 | `AgentSpec` | `completion` | `"text"` | `"text"` ends on plain assistant text; `"finish"` requires verified `finish(summary, artifacts, checks, open_issues)`. Profiles set `"finish"`. |
+| `AgentSpec` | `model_retries` | `3` | In-place retries of one model call that failed transiently (Module B marks timeouts, dropped connections, 429 and 5xx with `exc.transient = True`). Retries resend the same request, so they use no extra step or goal call. |
+| `AgentSpec` | `model_retry_wait_s` | `15` | First wait before such a retry; each later wait doubles. No wait starts if it would pass the task deadline or the goal's remaining active time. |
 | `GoalPolicy` | `max_model_calls` | `120` | Logical model calls across the root goal's execution phase (profiles default `160`). |
 | `GoalPolicy` | `active_seconds` | `600` | Cooperative active wall time across the root goal (human wait excluded). |
 | `GoalPolicy` | `reserve_calls` | `8` | Calls reserved exclusively for the goal owner to integrate and deliver. |

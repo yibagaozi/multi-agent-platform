@@ -279,6 +279,28 @@ def test_reply_that_breaks_off_midway_is_asked_once_more(monkeypatch):
     assert len(attempts) == 2
 
 
+@pytest.mark.parametrize("status,transient", [(400, False), (401, False), (429, True), (504, True)])
+def test_failed_call_says_whether_asking_again_could_help(monkeypatch, status, transient):
+    class Response:
+        status_code = status
+        def raise_for_status(self): raise requests.HTTPError(f"{status}", response=self)
+        def close(self): pass
+
+    monkeypatch.setattr(llm._session, "post", lambda url, **kw: Response())
+    with pytest.raises(requests.HTTPError) as info:
+        runtime.chat([{"role": "user", "content": "hi"}])
+    assert info.value.transient is transient
+
+
+def test_timeout_is_marked_transient(monkeypatch):
+    def post(url, **kw):
+        raise requests.ConnectionError("Read timed out.")
+    monkeypatch.setattr(llm._session, "post", post)
+    with pytest.raises(requests.ConnectionError) as info:
+        runtime.chat([{"role": "user", "content": "hi"}])
+    assert info.value.transient is True
+
+
 def test_malformed_arguments_come_back_as_the_raw_string(monkeypatch):
     chunks = json.loads(json.dumps(STREAM))
     chunks[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = '"a.md'

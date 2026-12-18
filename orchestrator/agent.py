@@ -17,6 +17,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import posixpath
 import re
 import time
@@ -119,10 +120,20 @@ class AgentSpec:
     context_chars: int = 0
     defer_cleanup: bool = False
     completion: Literal['text', 'finish'] = 'text'
+    # A model call that fails for a passing reason (timeout, dropped connection, rate limit,
+    # server error) is asked again in place this many times, after waiting model_retry_wait_s,
+    # then twice and four times as long. The deadline still applies to the waits.
+    model_retries: int = 3
+    model_retry_wait_s: float = 15.0
 
     def __post_init__(self):
         if self.completion not in ('text', 'finish'):
             raise ValueError('Invalid execution control: completion')
+        if isinstance(self.model_retries, bool) or not isinstance(self.model_retries, int) or self.model_retries < 0:
+            raise ValueError('Invalid execution control: model_retries')
+        wait = self.model_retry_wait_s
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not math.isfinite(wait) or wait < 0:
+            raise ValueError('Invalid execution control: model_retry_wait_s')
         for name in ('finalize_steps', 'context_chars'):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -322,6 +333,7 @@ class Agent:
         internal_tools: list[InternalTool] | None = None,
         memory: MemoryProvider | None = None,
         clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
         on_trace: TraceCallback | None = None,
         budget_provider=None,
         evidence_provider: Callable[[str], EvidenceStore] | None = None,
@@ -332,6 +344,7 @@ class Agent:
         self._internal = {_tool_name(t.schema): t for t in internal_tools or []}
         self._memory = memory
         self._clock = clock
+        self._sleep = sleep
         self._on_trace = on_trace
         self._budget_provider = budget_provider
         self._evidence_provider = evidence_provider
@@ -527,17 +540,9 @@ class Agent:
             self._trace(state, "model_request", messages=messages, raw_messages=state.messages,
                         tools=schemas, step=state.steps, closing=closing, request_notes=notes,
                         budget=budget.snapshot() if budget else None)
-            try:
-                resp = self._rt.chat(
-                    messages,
-                    schemas or None,
-                    agent_id=state.agent_id,
-                    task_id=state.task_id,
-                    temperature=self.spec.temperature,
-                )
-            except Exception as exc:  # B already retried; don't multiply retries here
-                log.exception("chat failed for %s/%s", state.agent_id, state.task_id)
-                return self._finish(state, start, False, "llm_error", f"Model call failed: {exc!r}")
+            resp = self._chat(state, start, messages, schemas, budget)
+            if isinstance(resp, Exception):
+                return self._finish(state, start, False, "llm_error", f"Model call failed: {resp!r}")
 
             _add_usage(state.usage, resp.usage)
             finish = getattr(resp, "finish_reason", None)  # runtimes without it never report a cut
@@ -775,6 +780,34 @@ class Agent:
                           'output': item.output_excerpt, 'attempt_id': state.attempt_id}
                          for item in state.outcomes if item.name in {'run_tests', 'run_python'}],
         )
+
+    def _chat(self, state: RunState, start: float, messages, schemas, budget):
+        """Ask the model, waiting out passing failures. Returns the reply or the last error.
+
+        A retry resends the same request: nothing ran in between, so it neither repeats a tool
+        nor counts as another step or another call against the goal budget.
+        """
+        for retry in range(self.spec.model_retries + 1):
+            try:
+                return self._rt.chat(
+                    messages,
+                    schemas or None,
+                    agent_id=state.agent_id,
+                    task_id=state.task_id,
+                    temperature=self.spec.temperature,
+                )
+            except Exception as exc:
+                log.warning("chat failed for %s/%s: %r", state.agent_id, state.task_id, exc)
+                wait = self.spec.model_retry_wait_s * 2 ** retry
+                time_left = [budget.seconds_left()] if budget else []
+                if self.spec.deadline_s is not None:
+                    elapsed = state.active_ms / 1000 + self._clock() - start
+                    time_left.append(self.spec.deadline_s - elapsed)
+                if (not getattr(exc, 'transient', False) or retry == self.spec.model_retries
+                        or any(wait >= left for left in time_left)):
+                    return exc
+                self._trace(state, "model_retry", error=repr(exc)[:300], retry=retry + 1, wait_s=wait)
+                self._sleep(wait)
 
     def _past_deadline(self, state: RunState, start: float) -> bool:
         limit = self.spec.deadline_s

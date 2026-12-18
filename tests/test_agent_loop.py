@@ -17,7 +17,7 @@ from tests.fakes import FakeClock, FakeRuntime, call, fail, ok, say
 
 
 def make(rt, **spec_kw):
-    agent_kw = {k: spec_kw.pop(k) for k in ("internal_tools", "memory", "clock") if k in spec_kw}
+    agent_kw = {k: spec_kw.pop(k) for k in ("internal_tools", "memory", "clock", "sleep", "budget_provider") if k in spec_kw}
     spec = AgentSpec(agent_id="coder-1", system_prompt="You write code.", **spec_kw)
     return Agent(spec, rt, **agent_kw)
 
@@ -87,6 +87,57 @@ def test_chat_exception_ends_run_instead_of_raising():
     assert not res.ok and res.stop_reason == "llm_error"
     assert "deepseek down" in res.output
     assert res.steps == 2
+
+
+def transient(message="Read timed out."):
+    exc = ConnectionError(message)
+    exc.transient = True
+    return exc
+
+
+def test_passing_model_failure_is_asked_again_in_place():
+    rt = FakeRuntime([call("read_file", {"path": "a"}), transient(), transient(), say("done")])
+    waits = []
+    res = make(rt, sleep=waits.append).run("t-1", "go")
+
+    assert res.ok and res.output == "done"
+    assert res.steps == 2  # the waits do not count as steps
+    assert waits == [15.0, 30.0]
+    assert rt.chat_calls[1]["messages"] == rt.chat_calls[2]["messages"] == rt.chat_calls[3]["messages"]
+
+
+def test_passing_failure_that_outlasts_the_retries_ends_the_run():
+    rt = FakeRuntime([transient()] * 3)
+    waits = []
+    res = make(rt, sleep=waits.append, model_retries=2, model_retry_wait_s=1).run("t-1", "go")
+
+    assert not res.ok and res.stop_reason == "llm_error" and "Read timed out" in res.output
+    assert waits == [1, 2] and len(rt.chat_calls) == 3
+
+
+def test_no_retry_wait_past_the_deadline():
+    clock = FakeClock()
+    rt = FakeRuntime([transient(), say("never asked")])
+    waits = []
+    res = make(rt, sleep=waits.append, clock=clock, deadline_s=10).run("t-1", "go")
+
+    assert not res.ok and res.stop_reason == "llm_error" and waits == []
+
+
+def test_rejected_request_is_not_retried():
+    rejected = RuntimeError("400 Bad Request")
+    rejected.transient = False
+    waits = []
+    res = make(FakeRuntime([rejected]), sleep=waits.append).run("t-1", "go")
+
+    assert not res.ok and res.stop_reason == "llm_error" and waits == []
+
+
+@pytest.mark.parametrize("field,value", [("model_retries", -1), ("model_retries", True),
+                                          ("model_retry_wait_s", float("inf")), ("model_retry_wait_s", -1)])
+def test_retry_knobs_are_validated(field, value):
+    with pytest.raises(ValueError, match=field):
+        AgentSpec(agent_id="a", system_prompt="s", **{field: value})
 
 
 def test_empty_reply_gets_one_notice_then_the_answer():

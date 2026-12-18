@@ -22,8 +22,9 @@ _BASE_URL = _env("LLM_BASE_URL", "HKGAI_URL", default="https://api1.hkgai.net/v1
 # The chat endpoint lives under /v1, which the course's HKGAI_URL leaves out.
 LLM_BASE_URL = _BASE_URL if _BASE_URL.endswith("/v1") else _BASE_URL + "/v1"
 LLM_MODEL = _env("LLM_MODEL", "HKGAI_MODEL_NAME", default="t2_hkgai-v3_fp8_1m_e7")
-# Longest wait for the reply to start, and for each next chunk of it.
-LLM_TIMEOUT_S = int(os.getenv("LLM_TIMEOUT_S", "60"))
+# Longest wait for the reply to start, and for each next chunk of it. A busy endpoint can
+# take well over a minute before its first token, and a request cut off then starts over.
+LLM_TIMEOUT_S = int(os.getenv("LLM_TIMEOUT_S", "120"))
 # Cap on generated tokens per reply, so a reply that never stops still ends in time.
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "8192"))
 # Extra JSON fields for every chat request, such as a provider's switch for reasoning:
