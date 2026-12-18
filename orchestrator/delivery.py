@@ -8,7 +8,11 @@ from pathlib import Path
 def inventory(runtime, members, owner, limit=200, *, for_digest=False):
     def include(name, *, directory=False):
         if for_digest:
-            return name not in {'.git', '.hg', '.svn', '.bzr'}
+            if name in {'.git', '.hg', '.svn', '.bzr'}:
+                return False
+            if directory:
+                return name not in {'inputs', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
+            return name != 'input-manifest.json'
         hidden = name in {'inputs', '__pycache__'} if directory else name == 'input-manifest.json'
         return not name.startswith('.') and not hidden
 
@@ -37,7 +41,7 @@ def inventory(runtime, members, owner, limit=200, *, for_digest=False):
 
 
 def workspace_digest(runtime, agent_id):
-    """Hash regular workspace files including dot paths, excluding VCS data and links.
+    """Hash regular workspace files including dot paths, excluding VCS data, caches, inputs and links.
 
     Over 200 files or 16 MiB in total, or an incomplete scan, returns None
     (unknown). A partial scan never proves that the workspace is unchanged.

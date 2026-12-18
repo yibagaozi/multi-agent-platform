@@ -8,6 +8,18 @@ def message_size(message):
     return len(json.dumps(message, ensure_ascii=False))
 
 
+def merge_user_messages(messages):
+    """Coalesce plain-text notes for strict chat templates, preserving raw history."""
+    merged = []
+    for message in messages:
+        if (merged and message.get('role') == merged[-1].get('role') == 'user'
+                and isinstance(message.get('content'), str) and isinstance(merged[-1].get('content'), str)):
+            merged[-1] = {**merged[-1], 'content': merged[-1]['content'] + '\n\n' + message['content']}
+        else:
+            merged.append(message)
+    return merged
+
+
 def handoff_chars(messages, first_new, context_chars, lazy):
     """Keep a short history allowance even when the task alone exceeds 6k."""
     allowance = 6000
@@ -171,6 +183,15 @@ def _fit_batch(selected, refs, max_chars, facts):
         available -= message_size(_facts_note(omitted))
     if available >= 0:
         return
+    # A batch of individually modest writes can overflow the window in aggregate.
+    for message in selected.values():
+        for call in message.get('tool_calls', []):
+            function = call['function']
+            before = message_size(function)
+            _compact_arguments(function, 800)
+            available += before - message_size(function)
+            if available >= 0:
+                return
     ordered = sorted(selected)
     tools = _tool_names([selected[i] for i in ordered])
     candidates = {ordered[k]: name for k, name in tools.items() if name != 'ask_human'}
@@ -263,16 +284,28 @@ def _select_turns(result, first_new, evidence, max_chars, important=(), facts=No
             if i not in selected:
                 selected[i] = result[i]
                 used += message_size(result[i])
-    pending_headers = [header for i, header in (facts or {}).items() if i not in selected]
-    if pending_headers:
-        used += message_size(_facts_note(pending_headers))
+    pending = {i: header for i, header in (facts or {}).items() if i not in selected}
+
+    def header_size(headers):
+        return message_size(_facts_note(headers.values())) if headers else 0
+
+    used += header_size(pending)
+
+    def try_add(block):
+        nonlocal used, pending
+        remaining = {i: header for i, header in pending.items() if i not in block}
+        cost = sum(message_size(result[i]) for i in block) + header_size(remaining) - header_size(pending)
+        if used + cost > max_chars:
+            return False
+        selected.update((i, result[i]) for i in block)
+        used += cost
+        pending = remaining
+        return True
+
     for index in important:
         for block in reversed(blocks):
             if index in block and block[0] not in selected:
-                size = sum(message_size(result[i]) for i in block)
-                if used + size <= max_chars:
-                    selected.update((i, result[i]) for i in block)
-                    used += size
+                try_add(block)
                 break
     if len(selected) < len(result):
         while True:
@@ -290,9 +323,6 @@ def _select_turns(result, first_new, evidence, max_chars, important=(), facts=No
     for block in reversed(blocks):
         if block[0] in selected:
             continue
-        size = sum(message_size(result[i]) for i in block)
-        if used + size > max_chars:
+        if not try_add(block):
             break
-        selected.update((i, result[i]) for i in block)
-        used += size
     return selected, note

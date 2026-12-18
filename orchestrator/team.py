@@ -312,7 +312,7 @@ class Team:
             with self._lock:
                 if continuation is None:
                     self._goal_records[task_id] = {'agent_id': agent_id, 'text': text,
-                        'start': start, 'segments': [], 'checks': [], 'consultations': [], 'result': None,
+                        'start': start, 'segments': [], 'checks': [], 'result': None,
                         'participants': {agent_id}}
                 goal_data = self._goal_records[task_id]
                 start = goal_data['start']
@@ -760,7 +760,6 @@ class Team:
             with self._lock:
                 record = self._goal_records.get(ctx.task_id.split('.')[0])
                 if record is not None:
-                    record['consultations'].append(res.progress)
                     record['checks'].extend(res.tool_checks)
                 if waiting and res.progress is not None:
                     # The lead was blocked on delegate. Merge its own side-run

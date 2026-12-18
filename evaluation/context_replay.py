@@ -12,7 +12,7 @@ from math import ceil
 from pathlib import Path
 
 from orchestrator.agent import READ_TOOLS, STALLED_NOTICE, WORKSPACE_MUTATORS, _evidence_detail, _norm_path, read_range
-from orchestrator.context import _select_turns, compact_messages, handoff_chars, message_size
+from orchestrator.context import merge_user_messages, _select_turns, compact_messages, handoff_chars, message_size
 
 STRATEGIES = {'S16': (16000, 'excerpt'), 'S80': (80000, 'excerpt'),
               'S80L': (80000, 'evict'), 'S80P': (80000, 'lazy')}
@@ -176,8 +176,8 @@ class Attempt:
     def _view(self, event, limit, mode, priority, shown, read_turn):
         raw, actual = event['raw_messages'], event['messages']
         retry = event.get('final_response_retry', False)
-        tail = []
-        if not retry and actual[-1]['role'] == 'user' and actual[-1] != raw[-1]:
+        tail = event.get('request_notes', [])
+        if 'request_notes' not in event and not retry and actual[-1]['role'] == 'user' and actual[-1] != raw[-1]:
             tail = [actual[-1]]
             if actual[-2].get('content') == STALLED_NOTICE:
                 tail.insert(0, actual[-2])
@@ -201,18 +201,18 @@ class Attempt:
                 if note and len(messages) < len(raw):
                     messages.insert(1, note)
                 messages[0] = actual[0]
-                if retry:
+                if retry and 'Paths observed in successful writes:' not in raw[-1]['content']:
                     messages[-1] = actual[-1]
-                return messages + tail
+                return merge_user_messages(messages + tail)
         messages = compact_messages(
             raw, self.first_new, self.refs, self.evidence, lazy=mode == 'lazy', shown=shown,
             max_chars=max_chars,
             result_chars=350 if retry else 1000, priority=priority,
             page_chars=None if retry else limit // 2)
         messages[0] = actual[0]
-        if retry:
-            messages[-1] = actual[-1]  # recorded successful-write list
-        return messages + tail
+        if retry and 'Paths observed in successful writes:' not in raw[-1]['content']:
+            messages[-1] = actual[-1]  # older traces added successful writes after compaction
+        return merge_user_messages(messages + tail)
 
 
 def replay(run):

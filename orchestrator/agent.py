@@ -26,7 +26,7 @@ from typing import Callable, Literal
 
 from .contracts import LLMResponse, RuntimeAPI, ToolResult
 from .tracing import TraceCallback, emit
-from .context import compact_messages, handoff_chars, message_size
+from .context import compact_messages, handoff_chars, merge_user_messages, message_size
 from .progress import TaskProgress
 
 log = logging.getLogger(__name__)
@@ -649,7 +649,10 @@ class Agent:
                     lazy=self.spec.context_mode == 'lazy',
                 )
                 for o in state.outcomes:
-                    if not o.seen_full and o.msg_index >= 0:
+                    if self.spec.context_mode == 'lazy' and o.name in READ_TOOLS:
+                        o.seen_full = o.msg_index in shown
+                        o.retried_truncated = False
+                    elif not o.seen_full and o.msg_index >= 0:
                         if o.msg_index in shown:
                             o.seen_full = True
                         elif (self.spec.context_mode == 'excerpt' and o.ok and o.name == 'read_file'
@@ -662,14 +665,17 @@ class Agent:
                             o.retried_truncated = _retried_truncated(state.outcomes, o)
             else:
                 messages = copy.deepcopy(state.messages)
+            notes = []
             if can_warn and repeated_reads(state.outcomes, self.spec.max_repeat_successes):
                 state.stall_notices += 1
-                messages.append({'role': 'user', 'content': STALLED_NOTICE})
+                notes.append({'role': 'user', 'content': STALLED_NOTICE})
             if control_note:
-                messages.append(control_note)
+                notes.append(control_note)
+            if notes or self.spec.context_chars:
+                messages = merge_user_messages(messages + notes)
             state.steps += 1
             self._trace(state, "model_request", messages=messages, raw_messages=state.messages,
-                        tools=schemas, step=state.steps, closing=closing,
+                        tools=schemas, step=state.steps, closing=closing, request_notes=notes,
                         budget=budget.snapshot() if budget else None)
             try:
                 resp = self._rt.chat(
@@ -800,7 +806,8 @@ class Agent:
         state.messages.append({'role': 'user', 'content':
             'The final reply had no usable answer. This is the sole supplementary response. '
             'Do not reason at length or request tools. Give a short user-facing handoff: actual saved '
-            'paths, checks actually run and unresolved requirements. Do not claim acceptance.'})
+            'paths, checks actually run and unresolved requirements. Do not claim acceptance.'
+            '\nPaths observed in successful writes: ' + json.dumps(state.written)})
         # Use a short, independent handoff prompt instead of replaying the
         # tool-heavy context that produced the empty answer.
         lazy = self.spec.context_mode == 'lazy'
@@ -808,7 +815,7 @@ class Agent:
                                     max_chars=handoff_chars(state.messages, state.first_new, self.spec.context_chars, lazy),
                                     result_chars=min(self.spec.tool_result_chars, 350),
                                     lazy=lazy)
-        messages[-1]['content'] += '\nPaths observed in successful writes: ' + json.dumps(state.written)
+        messages = merge_user_messages(messages)
         self._trace(state, 'model_request', messages=messages, raw_messages=state.messages,
                     tools=[], step=state.steps, closing=True, final_response_retry=True,
                     budget=budget.snapshot() if budget else None)

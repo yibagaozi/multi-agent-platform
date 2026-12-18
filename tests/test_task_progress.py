@@ -179,3 +179,25 @@ def test_consultation_facts_belong_to_the_goal_once(tmp_path):
     assert result.ok and result.progress.web_ok == 1
     assert result.progress.successful_writes == ['before', 'during', 'after']
     assert [e['progress']['web_ok'] for e in events if e['event'] == 'task_progress'] == [0, 1]
+
+
+def test_cache_only_subtask_with_many_inputs_keeps_no_change_warning(tmp_path):
+    def run_tests(args):
+        for name in ('__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'):
+            (root / name).mkdir()
+            (root / name / 'cache').write_text('generated')
+        return ok()
+
+    rt = FakeRuntime([call('delegate', {'agent': 'dev-1', 'task': 'fix'}),
+                      call('update_file', {'path': 'a'}), call('run_tests', {}), say('done'), say('ok')],
+                     tools=ALL_TOOLS, root=tmp_path,
+                     results={'update_file': fail('invalid_args', 'missing'), 'run_tests': run_tests})
+    root = rt.create_sandbox('dev-1').workspace_dir
+    (root / 'input-manifest.json').write_text('{}')
+    (root / 'inputs').mkdir()
+    for i in range(201):
+        (root / 'inputs' / str(i)).touch()
+    result = Team(rt, goal_policy=GoalPolicy()).assign('fix')
+    assert result.ok and workspace_digest(rt, 'dev-1') == {}
+    assert 'changed: none | failed edits: 1' in str(result.new_messages)
+    assert 'No visible deliverable files changed' in str(result.new_messages)

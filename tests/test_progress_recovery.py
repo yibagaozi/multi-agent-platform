@@ -428,8 +428,8 @@ def test_last_call_intent_is_not_a_delivery_or_supplement(finalize_steps, local)
     result = Agent(spec, rt, budget_provider=lambda _: budget).run('g', 'write')
     assert not result.ok and result.stop_reason == ('max_steps' if local else 'goal_budget')
     assert result.steps == 2 and budget.final_calls == 0
-    assert 'Report the actual delivery' in rt.chat_calls[1]['messages'][-2]['content']
-    assert rt.chat_calls[1]['messages'][-1]['content'].startswith('Execution control: {')
+    assert 'Report the actual delivery' in rt.chat_calls[1]['messages'][-1]['content']
+    assert 'Execution control: {' in rt.chat_calls[1]['messages'][-1]['content']
     assert (rt.chat_calls[1]['tools'] is None) == bool(finalize_steps)
 
 
@@ -591,7 +591,7 @@ def test_read_evidence_no_recursive_ids_and_index_filters_errors():
             # Check Execution-state index has no read_evidence and no ok=False web_fetch
             notes = [m['content'] for m in messages if 'Recent evidence:' in str(m.get('content', ''))]
             assert notes, f'Expected Execution-state index note when earlier turns omitted: {messages}'
-            idx_json = json.loads(notes[0].split('Recent evidence: ', 1)[1])
+            idx_json, _ = json.JSONDecoder().raw_decode(notes[0].split('Recent evidence: ', 1)[1])
             assert all(item['tool'] != 'read_evidence' for item in idx_json)
             assert all(item['tool'] != 'web_fetch' for item in idx_json)
             assert any(item['id'] == seen_state['root_id'] and 'ai detector' in item.get('detail', '')
@@ -739,7 +739,7 @@ def test_goal_recovers_from_read_stuck_without_checkpoint_and_trims_loop_history
     # and trailing read loop was trimmed from history while preserving earlier write_file.
     rec_call = rt.chat_calls[-1]
     assert 'read_file' in [s['function']['name'] for s in rec_call['tools']]
-    rec_prompt = rec_call['messages'][-2]['content']
+    rec_prompt = rec_call['messages'][-1]['content']
     assert 'Failure fingerprint: read:no_progress' in rec_prompt
     assert 'old evidence IDs' in rec_prompt
     rec_history_tools = [tc['function']['name'] for m in rec_call['messages'][:-1]
@@ -926,3 +926,45 @@ def test_lazy_profile_validation_and_explicit_override():
         suite['scenarios'][0]['spec_overrides']['context_mode'] = invalid
         with pytest.raises(ValueError, match='context_mode'):
             validate_suite(suite)
+
+
+def test_lazy_parallel_write_arguments_fit_window_and_preserve_pairing():
+    from evaluation.context_replay import pairing_errors
+
+    batch = _batch(*(('write_file', {'path': str(i), 'content': 'x' * 19000}) for i in range(5)))
+    rt = FakeRuntime([batch, say('done')], tools=ALL_TOOLS)
+    spec = AgentSpec('a', 'p', context_chars=80000, context_mode='lazy')
+    result = Agent(spec, rt).run('g', 'write')
+    view = rt.chat_calls[-1]['messages']
+    assert result.ok and sum(map(message_size, view)) <= 80000 and not pairing_errors(view)
+    assert len(view[2]['tool_calls']) == 5
+    assert 'Excerpt only' in str(view[2]) and 'x' * 19000 in str(result.new_messages)
+
+
+def test_lazy_only_currently_intact_reads_count_toward_stalls():
+    reads = [call('read_file', {'path': 'f'}) for _ in range(4)]
+    rt = FakeRuntime(reads + [call('ask_human', {'question': 'which?'})],
+                     results={'read_file': ok('x' * 4800)})
+    spec = AgentSpec('a', 'p', context_chars=8000, context_mode='lazy', max_repeat_successes=2)
+    result = Agent(spec, rt).run('g', 'inspect')
+    assert [o.repeat_eligible for o in result.suspension.state.outcomes] == [False, False, False, True]
+    assert 'repeated page scan' not in str(rt.chat_calls)
+
+
+def test_classroom_closing_and_scan_notices_merge_without_changing_history():
+    from evaluation.profiles import apply_profile
+
+    settings = apply_profile({'scenarios': [{}]}, 'classroom')['scenarios'][0]['spec_overrides']
+    spec = AgentSpec('a', 'p', max_steps=4, max_repeat_successes=1, **settings)
+    rt = FakeRuntime([call('read_file', {'path': 'f'}), call('read_file', {'path': './f'}),
+                      call('run_python', {'code': 'print(1)'}), say('done')], tools=ALL_TOOLS,
+                     results={'read_file': ok('content')})
+    result = Agent(spec, rt).run('g', 'inspect')
+    assert result.ok
+    for request in rt.chat_calls:
+        messages = request['messages']
+        assert not any(a['role'] == b['role'] == 'user' for a, b in zip(messages, messages[1:]))
+    note = rt.chat_calls[2]['messages'][-1]['content']
+    assert 'repeated page scan' in note and 'CLOSING:' in note
+    assert 'FINAL RESPONSE ONLY' in rt.chat_calls[-1]['messages'][-1]['content']
+    assert 'Execution control:' not in str(result.new_messages)
