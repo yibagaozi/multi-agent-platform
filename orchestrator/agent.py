@@ -26,7 +26,7 @@ from typing import Callable, Literal
 
 from .contracts import LLMResponse, RuntimeAPI, ToolResult
 from .tracing import TraceCallback, emit
-from .context import compact_messages
+from .context import compact_messages, handoff_chars, message_size
 from .progress import TaskProgress
 
 log = logging.getLogger(__name__)
@@ -67,6 +67,16 @@ STALLED_NOTICE = (
 )
 
 READ_TOOLS = frozenset({"read_file", "read_evidence"})
+CONTEXT_GUIDANCE = (
+    '\nLarge files do not fit in chat. Avoid paging through whole files. Use run_python '
+    'when available to locate relevant definitions and print short snippets, then patch '
+    'in place and verify. When leading a team, delegate implementation early, before '
+    'reading the implementation yourself. Preserve unrelated work. For extensions, '
+    'use update_file with short unique anchors or run_python to patch one section '
+    'at a time. Do not rewrite a whole large file in one tool call. '
+    'Route clarification questions through ask_human or ask_pm when available. '
+    'A final reply ends the task. Only send it after delivery or to report a blocker.'
+)
 WORKSPACE_MUTATORS = frozenset({
     "write_file", "update_file", "run_python", "run_tests", "git_merge", "git_sync", "delete_file"
 })
@@ -113,8 +123,11 @@ class AgentSpec:
     tool_result_chars: int = 1600
     defer_cleanup: bool = False
     final_response_retries: int = 0
+    context_mode: Literal['excerpt', 'lazy'] = 'excerpt'
 
     def __post_init__(self):
+        if self.context_mode not in ('excerpt', 'lazy'):
+            raise ValueError('Invalid execution control: context_mode')
         for name in ('finalize_steps', 'context_chars', 'tool_result_chars', 'final_response_retries'):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < (1 if name == 'tool_result_chars' else 0):
@@ -130,6 +143,8 @@ class ToolContext:
     # The run's conversation up to this call, as a copy: the last assistant message is the
     # one that made the call, and calls after this one in the same batch have no reply yet.
     messages: list[dict] = field(default_factory=list)
+    # Only this actor's own side runs, completed while this call was blocked.
+    consultations: list[TaskProgress] = field(default_factory=list)
 
 
 @dataclass
@@ -199,6 +214,7 @@ class RunState:
     nudged_intent: bool = False
     stall_notices: int = 0
     pm_consultation: bool = False
+    progress: TaskProgress = field(default_factory=TaskProgress)
 
 
 @dataclass
@@ -581,23 +597,13 @@ class Agent:
                 schemas = [s for s in schemas if _tool_name(s) not in CLOSING_BLOCKED_TOOLS]
             if state.final_only:
                 schemas = []
-            sys_extra = ''
+            control = ''
             if self.spec.finalize_steps or budget:
-                sys_extra += ('\nExecution control: ' + json.dumps(budget.snapshot() if budget else {})
+                control = ('Execution control: ' + json.dumps(budget.snapshot() if budget else {})
                     + f'; calls left for this attempt including this call: {left}. '
                     + ('FINAL RESPONSE ONLY. State actual artifacts, checks and limitations.' if state.final_only else
                        'CLOSING: merge existing work, save required artifacts, perform one focused check and deliver.'
                        if closing else 'Write the smallest required artifact early, then improve it. Batch essential human questions. Keep temporary validation files; avoid optional cleanup.'))
-            if self.spec.context_chars and not state.final_only:
-                sys_extra += (
-                    '\nLarge files do not fit in chat. Avoid paging through whole files. Use run_python '
-                    'when available to locate relevant definitions and print short snippets, then patch '
-                    'in place and verify. When leading a team, delegate implementation early, before '
-                    'reading the implementation yourself. Preserve unrelated work. For extensions, '
-                    'use update_file with short unique anchors or run_python to patch one section '
-                    'at a time. Do not rewrite a whole large file in one tool call. '
-                    'Route clarification questions through ask_human or ask_pm when available. '
-                    'A final reply ends the task. Only send it after delivery or to report a blocker.')
             if state.written and (self.spec.context_chars or self.spec.finalize_steps or budget):
                 shown_paths = state.written[-12:]
                 written_json = json.dumps(shown_paths, ensure_ascii=False)
@@ -605,7 +611,8 @@ class Agent:
                     written_json = written_json[:297] + '...]'
                 extra_note = (f' (+{len(state.written) - len(shown_paths)} earlier)'
                               if len(state.written) > len(shown_paths) else '')
-                sys_extra += f'\nFiles already written in this attempt{extra_note}: {written_json}.'
+                control += f'\nFiles already written in this attempt{extra_note}: {written_json}.'
+            control_note = {'role': 'user', 'content': control.strip()} if control else None
 
             # Keep scan history across scripts, but warn only in response to a read.
             can_warn = (self.spec.context_chars and not state.final_only and self.spec.max_repeat_successes
@@ -629,22 +636,24 @@ class Agent:
                 priority = {o.msg_index for o in state.outcomes
                             if o.turn == state.steps and o.ok and o.name in READ_TOOLS
                             and o.msg_index >= 0 and read_range(o.name, o.args) in abbreviated_keys}
-                stalled_reserve = (len(json.dumps({'role': 'user', 'content': STALLED_NOTICE}, ensure_ascii=False))) if (
+                stalled_reserve = message_size({'role': 'user', 'content': STALLED_NOTICE}) if (
                     can_warn
                     and sum(o.ok and o.name in READ_TOOLS for o in state.outcomes) >= self.spec.max_repeat_successes
                 ) else 0
-                extra_size = (len(json.dumps(sys_extra, ensure_ascii=False)) - 2) if sys_extra else 0
+                extra_size = message_size(control_note) if control_note else 0
                 budget_chars = max(1, self.spec.context_chars - extra_size - stalled_reserve)
                 messages = compact_messages(
                     state.messages, state.first_new, state.references, state.evidence,
                     max_chars=budget_chars, result_chars=self.spec.tool_result_chars,
                     shown=shown, priority=priority, page_chars=page_chars,
+                    lazy=self.spec.context_mode == 'lazy',
                 )
                 for o in state.outcomes:
                     if not o.seen_full and o.msg_index >= 0:
                         if o.msg_index in shown:
                             o.seen_full = True
-                        elif o.ok and o.name == 'read_file' and o.output_len > page_chars and o.turn == state.steps:
+                        elif (self.spec.context_mode == 'excerpt' and o.ok and o.name == 'read_file'
+                              and o.output_len > page_chars and o.turn == state.steps):
                             # Oversized single page cannot fit intact; its evidence ID was delivered.
                             o.seen_full = True
                         elif o.ok and o.turn == state.steps and o.name in READ_TOOLS:
@@ -653,11 +662,11 @@ class Agent:
                             o.retried_truncated = _retried_truncated(state.outcomes, o)
             else:
                 messages = copy.deepcopy(state.messages)
-            if sys_extra:
-                messages[0]['content'] += sys_extra
             if can_warn and repeated_reads(state.outcomes, self.spec.max_repeat_successes):
                 state.stall_notices += 1
                 messages.append({'role': 'user', 'content': STALLED_NOTICE})
+            if control_note:
+                messages.append(control_note)
             state.steps += 1
             self._trace(state, "model_request", messages=messages, raw_messages=state.messages,
                         tools=schemas, step=state.steps, closing=closing,
@@ -753,6 +762,8 @@ class Agent:
                 'text': state.messages[-1]['content'],
                 'detail': _evidence_detail(name, args),
             }
+            if name in {'write_file', 'update_file'} and isinstance(args, dict) and args.get('path'):
+                state.evidence[eid]['edit_path'] = _norm_path(args['path'])
         if result.ok and name in {'write_file', 'update_file'} and isinstance(args, dict):
             path = args.get('path')
             if isinstance(path, str):
@@ -774,6 +785,7 @@ class Agent:
             output_len=len(result.output),
         )
         state.outcomes.append(outcome)
+        state.progress.observe(outcome)
 
     def _retry_final(self, state, start, budget, owner):
         """One independent, tool-free reply; never promote reasoning to a final answer."""
@@ -791,9 +803,11 @@ class Agent:
             'paths, checks actually run and unresolved requirements. Do not claim acceptance.'})
         # Use a short, independent handoff prompt instead of replaying the
         # tool-heavy context that produced the empty answer.
+        lazy = self.spec.context_mode == 'lazy'
         messages = compact_messages(state.messages, state.first_new, state.references, state.evidence,
-                                    max_chars=min(self.spec.context_chars or 6000, 6000),
-                                    result_chars=min(self.spec.tool_result_chars, 350))
+                                    max_chars=handoff_chars(state.messages, state.first_new, self.spec.context_chars, lazy),
+                                    result_chars=min(self.spec.tool_result_chars, 350),
+                                    lazy=lazy)
         messages[-1]['content'] += '\nPaths observed in successful writes: ' + json.dumps(state.written)
         self._trace(state, 'model_request', messages=messages, raw_messages=state.messages,
                     tools=[], step=state.steps, closing=True, final_response_retry=True,
@@ -849,7 +863,7 @@ class Agent:
             error_fingerprint=fingerprint,
             suspension=suspension,
             forced_final=forced_final,
-            progress=TaskProgress.from_outcomes(state.outcomes),
+            progress=copy.deepcopy(state.progress),
             tool_checks=[{'tool': item.name, 'ok': item.ok, 'error_type': item.error_type,
                           'output': item.output_excerpt, 'attempt_id': state.attempt_id}
                          for item in state.outcomes if item.name in {'run_tests', 'run_python'}],
@@ -991,12 +1005,15 @@ class Agent:
     def _run_internal(self, state: RunState, name: str, args: dict) -> ToolResult:
         tool = self._internal[name]
         began = self._clock()
+        context = ToolContext(self.spec.agent_id, state.task_id, list(state.messages))
         try:
-            return tool.handler(ToolContext(self.spec.agent_id, state.task_id, list(state.messages)), args)
+            return tool.handler(context, args)
         except Exception as exc:
             log.exception("internal tool %s failed", name)
             return _error("internal_error", f"Orchestrator tool `{name}` failed: {exc!r}")
         finally:
+            if context.consultations:
+                state.progress = TaskProgress.combine([state.progress, *context.consultations])
             if tool.waits_on_others:
                 # _finish and _past_deadline add the whole stretch since `start`, this wait
                 # included, so taking it off here leaves only the agent's own time. A call
@@ -1048,6 +1065,8 @@ class Agent:
                 recalled = ""
             if recalled.strip():
                 content += "\n\n## Lessons from your past tasks\n" + recalled.strip()
+        if self.spec.context_chars:
+            content += CONTEXT_GUIDANCE
         return {"role": "system", "content": content}
 
 

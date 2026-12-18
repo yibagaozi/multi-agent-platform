@@ -27,7 +27,8 @@ def apply_profile(suite, profile='standard', network=None):
         if scene['network'] not in {'on', 'off'}:
             raise ValueError('network must be on or off')
         settings = scene.setdefault('spec_overrides', {})
-        for name, value in {'finalize_steps': 4, 'context_chars': 16000,
+        for name, value in {'finalize_steps': 4, 'context_chars': 80000 if profile == 'standard' else 16000,
+                            'context_mode': 'lazy' if profile == 'standard' else 'excerpt',
                             'tool_result_chars': 1000, 'defer_cleanup': True,
                             'final_response_retries': 1}.items():
             settings.setdefault(name, value)

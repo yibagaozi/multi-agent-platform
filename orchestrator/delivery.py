@@ -5,20 +5,27 @@ import stat
 from pathlib import Path
 
 
-def inventory(runtime, members, owner, limit=200):
+def inventory(runtime, members, owner, limit=200, *, for_digest=False):
+    def include(name, *, directory=False):
+        if for_digest:
+            return name not in {'.git', '.hg', '.svn', '.bzr'}
+        hidden = name in {'inputs', '__pycache__'} if directory else name == 'input-manifest.json'
+        return not name.startswith('.') and not hidden
+
+    def fail_scan(error):
+        raise error
+
     files, errors = [], []
     for aid in [owner, *(a for a in sorted(members) if a != owner)]:
         try:
             root = Path(runtime.create_sandbox(aid).workspace_dir).resolve()
-            for parent, directories, names in os.walk(root, followlinks=False):
-                directories[:] = [name for name in directories if not name.startswith('.')
-                    and name not in {'inputs', '__pycache__'} and not (Path(parent) / name).is_symlink()
+            for parent, directories, names in os.walk(root, followlinks=False, onerror=fail_scan if for_digest else None):
+                directories[:] = [name for name in directories if include(name, directory=True)
+                    and not (Path(parent) / name).is_symlink()
                     and (Path(parent) / name).resolve().is_relative_to(root)]
                 for name in sorted(names):
                     path = Path(parent) / name
-                    if name.startswith('.') or path.is_symlink() or not path.resolve().is_relative_to(root):
-                        continue
-                    if name == 'input-manifest.json':
+                    if not include(name) or path.is_symlink() or not path.resolve().is_relative_to(root):
                         continue
                     if len(files) >= limit:
                         return {'files': files, 'errors': errors, 'truncated': True}
@@ -30,9 +37,13 @@ def inventory(runtime, members, owner, limit=200):
 
 
 def workspace_digest(runtime, agent_id):
-    """Bound the handoff check. Unknown or partial scans never prove 'unchanged'."""
+    """Hash regular workspace files including dot paths, excluding VCS data and links.
+
+    Over 200 files or 16 MiB in total, or an incomplete scan, returns None
+    (unknown). A partial scan never proves that the workspace is unchanged.
+    """
     try:
-        observed = inventory(runtime, [agent_id], agent_id)
+        observed = inventory(runtime, [agent_id], agent_id, for_digest=True)
         if observed['errors'] or observed['truncated']:
             return None
         root = Path(runtime.create_sandbox(agent_id).workspace_dir)

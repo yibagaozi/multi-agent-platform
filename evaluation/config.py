@@ -88,6 +88,8 @@ def validate_suite(data: dict) -> dict:
         settings = scene['spec_overrides']
         if not isinstance(settings, dict):
             raise ValueError('spec_overrides must be an object')
+        if settings.get('context_mode', 'excerpt') not in ('excerpt', 'lazy'):
+            raise ValueError('Invalid AgentSpec setting: context_mode')
         for key in ('max_steps', 'finalize_steps', 'context_chars', 'tool_result_chars', 'final_response_retries'):
             if key in settings and (isinstance(settings[key], bool) or not isinstance(settings[key], int)
                                     or settings[key] < (1 if key in {'max_steps', 'tool_result_chars'} else 0)):

@@ -25,6 +25,7 @@ class Check:
 class TaskProgress:
     # None means unknown. Only two complete scans can establish [].
     changed_paths: list[str] | None = None
+    deleted_paths: list[str] | None = None
     successful_writes: list[str] = field(default_factory=list)
     failed_edits: int = 0
     last_edit_error: str | None = None
@@ -40,29 +41,32 @@ class TaskProgress:
     def from_outcomes(cls, outcomes: Iterable[ToolOutcome]) -> TaskProgress:
         facts = cls()
         for item in outcomes:
-            if item.name in ('write_file', 'update_file'):
-                if not item.ok:
-                    facts.failed_edits += 1
-                    facts.last_edit_error = item.output_excerpt[:1000] or item.error_type
-                elif isinstance(item.args.get('path'), str):
-                    path = posixpath.normpath(item.args['path'].replace('\\', '/'))
-                    if path not in facts.successful_writes:
-                        facts.successful_writes.append(path)
-            elif item.name in ('run_python', 'run_tests'):
-                facts.last_check = item.name
-                check = facts.checks.setdefault(item.name, Check())
-                check.count += 1
-                check.last_ok = item.ok
-                if not item.ok:
-                    check.last_failure = item.output_excerpt[:1000] or item.error_type
-            elif item.name in ('web_search', 'web_fetch'):
-                if item.error_type == 'research_budget':
-                    facts.web_budget_rejected += 1
-                elif item.ok:
-                    facts.web_ok += 1
-                else:
-                    facts.web_failed += 1
+            facts.observe(item)
         return facts
+
+    def observe(self, item: ToolOutcome):
+        if item.name in ('write_file', 'update_file'):
+            if not item.ok:
+                self.failed_edits += 1
+                self.last_edit_error = item.output_excerpt[:1000] or item.error_type
+            elif isinstance(item.args.get('path'), str):
+                path = posixpath.normpath(item.args['path'].replace('\\', '/'))
+                if path not in self.successful_writes:
+                    self.successful_writes.append(path)
+        elif item.name in ('run_python', 'run_tests'):
+            self.last_check = item.name
+            check = self.checks.setdefault(item.name, Check())
+            check.count += 1
+            check.last_ok = item.ok
+            if not item.ok:
+                check.last_failure = item.output_excerpt[:1000] or item.error_type
+        elif item.name in ('web_search', 'web_fetch'):
+            if item.error_type == 'research_budget':
+                self.web_budget_rejected += 1
+            elif item.ok:
+                self.web_ok += 1
+            else:
+                self.web_failed += 1
 
     @classmethod
     def combine(cls, attempts: Iterable[TaskProgress | None]) -> TaskProgress:
@@ -89,19 +93,20 @@ class TaskProgress:
         return total
 
     def compare_workspace(self, before, after):
-        self.changed_paths = None
+        self.changed_paths = self.deleted_paths = None
         if before is not None and after is not None:
-            self.changed_paths = sorted(path for path in before.keys() | after.keys()
-                                        if before.get(path) != after.get(path))
+            self.changed_paths = sorted(path for path in after if before.get(path) != after[path])
+            self.deleted_paths = sorted(before.keys() - after.keys())
 
     def header(self, agent: str) -> str:
         """A single bounded line. A successful script is not a passing test suite."""
         paths = 'unknown' if self.changed_paths is None else ', '.join(self.changed_paths) or 'none'
-        error = f' (last: {_short(self.last_edit_error, 57)})' if self.last_edit_error else ''
+        deleted = f' | deleted: {_short(", ".join(self.deleted_paths), 32)}' if self.deleted_paths else ''
+        error = f' (last: {_short(self.last_edit_error, 46)})' if self.last_edit_error else ''
         check = 'none'
         if self.last_check:
             status = 'ok' if self.checks[self.last_check].last_ok else 'failed'
             check = f'{self.last_check} {status}'
         saved = {None: 'unknown', True: 'yes', False: 'no'}[self.branch_saved]
-        return (f'[facts] {_short(agent, 30)} | changed: {_short(paths, 58)} | '
+        return (f'[facts] {_short(agent, 26)} | changed: {_short(paths, 46)}{deleted} | '
                 f'failed edits: {self.failed_edits}{error} | last check: {check} | saved to branch: {saved}')

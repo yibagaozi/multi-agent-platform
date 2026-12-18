@@ -33,7 +33,10 @@ def calls_by(rt, agent):
 
 
 def last_message(rt, i):
-    return rt.chat_calls[i]["messages"][-1]["content"]
+    messages = rt.chat_calls[i]["messages"]
+    if messages[-1]['role'] == 'user' and messages[-1]['content'].startswith('Execution control: {'):
+        return messages[-2]['content']
+    return messages[-1]["content"]
 
 
 def tool_names(chat_call):

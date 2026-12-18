@@ -67,13 +67,14 @@ def test_interruption_allows_only_one_distinct_retry():
     assert 'dispatch limit' in budget.assign([('dev', 'again')])
 
 
-def test_visible_edits_ignore_scratch_and_detect_equal_size_rewrites(tmp_path):
+def test_digest_tracks_dotfiles_and_equal_size_rewrites(tmp_path):
     rt = FakeRuntime([], root=tmp_path)
     root = rt.create_sandbox('dev').workspace_dir
     (root / 'page').write_text('old')
     initial = workspace_digest(rt, 'dev')
     (root / '.scratch').write_text('temp')
-    assert initial and initial == workspace_digest(rt, 'dev')
+    assert initial and initial != workspace_digest(rt, 'dev')
+    initial = workspace_digest(rt, 'dev')
     (root / 'page').write_text('new')
     assert initial != workspace_digest(rt, 'dev')
 
@@ -427,7 +428,8 @@ def test_last_call_intent_is_not_a_delivery_or_supplement(finalize_steps, local)
     result = Agent(spec, rt, budget_provider=lambda _: budget).run('g', 'write')
     assert not result.ok and result.stop_reason == ('max_steps' if local else 'goal_budget')
     assert result.steps == 2 and budget.final_calls == 0
-    assert 'Report the actual delivery' in rt.chat_calls[1]['messages'][-1]['content']
+    assert 'Report the actual delivery' in rt.chat_calls[1]['messages'][-2]['content']
+    assert rt.chat_calls[1]['messages'][-1]['content'].startswith('Execution control: {')
     assert (rt.chat_calls[1]['tools'] is None) == bool(finalize_steps)
 
 
@@ -632,7 +634,9 @@ def test_large_write_args_compacted_as_valid_json_with_written_list_and_budget()
     # valid JSON, total message_size stays within context_chars, and server.py remains visible!
     req3 = rt.chat_calls[2]['messages']
     assert sum(map(message_size, req3)) <= spec.context_chars
-    assert 'server.py' in req3[0]['content'] and 'index.html' in req3[0]['content']
+    assert req3[0] == rt.chat_calls[0]['messages'][0]
+    assert req3[-1]['role'] == 'user'
+    assert 'server.py' in req3[-1]['content'] and 'index.html' in req3[-1]['content']
     assistant_calls = [tc for m in req3 if m['role'] == 'assistant' for tc in m.get('tool_calls', [])]
     assert len(assistant_calls) == 2  # both turns survived instead of evicting server.py!
     for tc in assistant_calls:
@@ -735,7 +739,7 @@ def test_goal_recovers_from_read_stuck_without_checkpoint_and_trims_loop_history
     # and trailing read loop was trimmed from history while preserving earlier write_file.
     rec_call = rt.chat_calls[-1]
     assert 'read_file' in [s['function']['name'] for s in rec_call['tools']]
-    rec_prompt = rec_call['messages'][-1]['content']
+    rec_prompt = rec_call['messages'][-2]['content']
     assert 'Failure fingerprint: read:no_progress' in rec_prompt
     assert 'old evidence IDs' in rec_prompt
     rec_history_tools = [tc['function']['name'] for m in rec_call['messages'][:-1]
@@ -858,3 +862,67 @@ def test_prior_goal_ask_human_is_not_essential_in_next_goal():
     assert team.assign('goal 2').ok
     last_msgs = rt.chat_calls[-1]['messages']
     assert 'Q1 ' + 'X' * 500 not in str(last_msgs)
+
+
+def test_lazy_request_control_is_ephemeral_and_follows_complete_tool_batches():
+    from evaluation.context_replay import pairing_errors
+
+    traces = []
+    rt = FakeRuntime([_batch(('write_file', {'path': 'a'}), ('read_file', {'path': 'b'})),
+                      call('run_python', {'code': 'print(1)'}), say('done')], tools=ALL_TOOLS,
+                     results={'read_file': ok('b' * 8000), 'run_python': ok('p' * 8000)})
+    spec = AgentSpec('lead', 'instructions', context_mode='lazy', context_chars=80000,
+                     max_steps=3, finalize_steps=2)
+    budget = GoalBudget(GoalPolicy(), 'lead')
+    result = Agent(spec, rt, budget_provider=lambda _: budget, on_trace=traces.append).run('t', 'task')
+    requests = [e for e in traces if e['event'] == 'model_request']
+    assert result.ok and len(requests) == 3
+    for index, request in enumerate(requests):
+        view = request['messages']
+        assert view[0] == requests[0]['messages'][0] == request['raw_messages'][0]
+        assert 'Execution control:' not in str(request['raw_messages'])
+        assert view[-1]['role'] == 'user' and 'model_calls_left' in view[-1]['content']
+        assert not pairing_errors(view) and view == rt.chat_calls[index]['messages']
+        assert sum(map(message_size, view)) <= spec.context_chars
+    assert 'CLOSING:' in requests[1]['messages'][-1]['content']
+    assert 'Files already written' in requests[1]['messages'][-1]['content']
+    assert 'FINAL RESPONSE ONLY' in requests[2]['messages'][-1]['content']
+    assert not requests[2]['tools'] and 'p' * 8000 in str(requests[2]['messages'])
+
+
+def test_lazy_evidence_page_limit_and_intact_flags():
+    rt = FakeRuntime([], results={'web_fetch': ok('a' * 100000)}, tools=ALL_TOOLS)
+    def chat(messages, tools=None, **kwargs):
+        if messages[-1]['role'] == 'user':
+            return call('web_fetch', {'url': 'x'})
+        if 'offset=12000' in messages[-1]['content']:
+            return call('ask_human', {'question': 'Next?'})
+        eid = messages[-1]['content'].split('Full tool evidence: ')[1].split(';')[0]
+        return call('read_evidence', {'id': eid})
+    rt.chat = chat
+    spec = AgentSpec('agent', 'prompt', context_mode='lazy', context_chars=80000)
+    pause = Agent(spec, rt).run('t', 'read')
+    page = pause.suspension.state.outcomes[-1]
+    assert page.name == 'read_evidence' and page.seen_full
+    assert 12000 < page.output_len < 12100
+
+
+def test_lazy_profile_validation_and_explicit_override():
+    from evaluation.config import validate_suite
+    from evaluation.profiles import apply_profile
+
+    suite = {'version': 1, 'scenarios': [{'id': 's', 'lead': 'a', 'members': [{'id': 'a', 'prompt': 'p'}],
+                                          'tasks': [{'id': 't', 'prompt': 'task'}]}]}
+    assert AgentSpec('a', 'p').context_mode == 'excerpt'
+    for profile, mode, size in [('standard', 'lazy', 80000), ('classroom', 'excerpt', 16000)]:
+        settings = validate_suite(apply_profile(suite, profile))['scenarios'][0]['spec_overrides']
+        assert settings['context_mode'] == mode and settings['context_chars'] == size
+    suite['scenarios'][0]['spec_overrides'] = {'context_mode': 'excerpt', 'context_chars': 4000}
+    settings = apply_profile(suite)['scenarios'][0]['spec_overrides']
+    assert settings['context_mode'] == 'excerpt' and settings['context_chars'] == 4000
+    for invalid in [None, 0, [], 'wrong']:
+        with pytest.raises(ValueError, match='context_mode'):
+            AgentSpec('a', 'p', context_mode=invalid)
+        suite['scenarios'][0]['spec_overrides']['context_mode'] = invalid
+        with pytest.raises(ValueError, match='context_mode'):
+            validate_suite(suite)

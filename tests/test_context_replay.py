@@ -70,3 +70,65 @@ def test_replay_counts_prior_turns_only_and_separates_attempts(tmp_path):
         assert c['reads'] == c['reads_total'] == c['notes_total'] == c['edit'] == 2
         assert not c['errors']
     assert stats['S80L'].counts['notes'] == 2
+
+
+def test_progressive_shortens_oldest_before_eviction_and_reports_intact_results():
+    messages = [{'role': 'system', 'content': 'system'}, {'role': 'user', 'content': 'task'}]
+    messages += exchange('web_fetch', 'w', 'A' * 3600)
+    messages += exchange('run_python', 'p', 'B' * 2000)
+    messages += exchange('read_file', 'r', 'C' * 2000)
+    shown = set()
+    view = compact_messages(messages, 1, {3: 'e1'}, {}, max_chars=7000, result_chars=300,
+                            lazy=True, shown=shown, page_chars=2, priority=[3])
+    assert len(view) == len(messages) and view[4:] == messages[4:]
+    assert 'Full tool evidence: e1' in view[3]['content'] and shown == {5, 7}
+    assert sum(map(message_size, view)) <= 7000 and not pairing_errors(view)
+
+
+def test_evicted_delegate_still_has_all_facts_and_latest_batch_gets_remaining_space():
+    messages = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'goal'}]
+    headers = '[runtime_error] [facts] dev | failed edits: 4\n[facts] qa | changed: none'
+    messages += exchange('delegate', 'd', headers + '\n\n---\n\n' + 'claimed success' * 500)
+    messages[2]['tool_calls'][0]['function']['arguments'] = json.dumps({'task': 'brief' * 3000})
+    messages += exchange('ask_human', 'h', 'human answer')
+    a, b = exchange('web_fetch', 'w', 'A' * 15000), exchange('run_python', 'p', 'B' * 15000)
+    a[0]['tool_calls'] += b[0]['tool_calls']
+    messages.extend([*a, b[1]])
+    shown = set()
+    view = compact_messages(messages, 1, {3: 'e1', 7: 'e2', 8: 'e3'}, {},
+                            max_chars=15000, result_chars=300, lazy=True, shown=shown)
+    assert headers in view[1]['content'] and 'claimed success' not in str(view)
+    assert not pairing_errors(view) and sum(map(message_size, view)) <= 15000
+    assert shown == {5}
+    assert all(len(m['content']) > 6000 and 'Full tool evidence:' in m['content'] for m in view[-2:])
+
+
+def test_replay_matches_prior_content_across_tools_and_expires_resolved_edits(tmp_path):
+    directory = tmp_path / 'scenarios' / 's'
+    directory.mkdir(parents=True)
+    raw = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'goal'}]
+    rows = []
+
+    def emit(event, **kwargs):
+        rows.append(json.dumps(dict(event=event, attempt_id='a', **kwargs)))
+
+    emit('agent_start', messages=raw)
+    for i, (name, path, output, ok) in enumerate([
+        ('web_fetch', '', 'source\r\ntext  ', True),
+        ('read_evidence', '', 'source\ntext', True),
+        ('update_file', './a', 'bad anchor', False),
+        ('write_file', 'b', 'wrote b', True),
+        ('write_file', 'a', 'wrote a', True),
+    ]):
+        emit('model_request', messages=raw, raw_messages=raw)
+        raw += exchange(name, str(i), output)
+        args = {'id': 'a:3'} if name == 'read_evidence' else {'path': path}
+        emit('tool_result', name=name, args=args, ok=ok, message=raw[-1])
+    emit('model_request', messages=raw, raw_messages=raw)
+    emit('agent_finish')
+    (directory / 'trace.jsonl').write_text('\n'.join(rows))
+    for metric in replay(tmp_path).values():
+        c = metric.counts
+        assert c['reads_total'] == c['reads'] == 1 and c['range_total'] == 0
+        assert c['edit_total'] == c['edit'] == 2
+        assert c['edit_facts_total'] == c['edit_facts'] == 1

@@ -28,7 +28,8 @@ def test_observations_preserve_errors_and_distinguish_unknown_from_no_change():
     facts.compare_workspace({}, None)
     assert 'changed: unknown' in facts.header('qa')
     facts.compare_workspace({'a': b'old', 'b': b'gone'}, {'a': b'new', 'c': b'new'})
-    assert facts.changed_paths == ['a', 'b', 'c']
+    assert facts.changed_paths == ['a', 'c'] and facts.deleted_paths == ['b']
+    assert 'changed: a, c | deleted: b' in facts.header('qa')
     later = TaskProgress.from_outcomes([ToolOutcome('run_tests', {}, True, None),
                                        ToolOutcome('run_python', {}, True, None)])
     merged = TaskProgress.combine([facts, later])
@@ -66,7 +67,9 @@ def test_parallel_facts_precede_worker_claims_even_in_an_excerpt(tmp_path):
     assert result.ok and not result.progress.branch_saved
     assert result.progress.branch_error == 'cannot save'
     assert result.progress.failed_edits == 0  # independent of workers
-    text = runtime.chat_calls[-1]['messages'][-1]['content']
+    messages = runtime.chat_calls[-1]['messages']
+    assert messages[-1]['role'] == 'user' and messages[-2]['role'] == 'tool'
+    text = messages[-2]['content']
     for job, line in zip(jobs, text.splitlines()[:3], strict=True):
         assert len(line) < 300 and line.startswith('[facts] ' + job['agent'])
         assert 'changed: none | failed edits: 1 (last: Snippet not found' in line
@@ -134,3 +137,45 @@ def test_r3_dev_handoff():
     assert facts.changed_paths == [] and facts.successful_writes == []
     assert facts.failed_edits == 4 and 'Snippet not found' in facts.last_edit_error
     assert sum(o.name == 'update_file' and not o.ok for o in outcomes) == 4
+
+
+def test_unprofiled_team_skips_digests(tmp_path, monkeypatch):
+    def forbidden(*args):
+        raise AssertionError('raw tasks should not scan the workspace')
+
+    monkeypatch.setattr('orchestrator.team.workspace_digest', forbidden)
+    rt = FakeRuntime([say('done')], tools=ALL_TOOLS, root=tmp_path)
+    assert Team(rt).assign('test').progress.changed_paths is None
+
+
+def test_dot_directory_write_is_an_edit_and_vcs_files_are_not(tmp_path):
+    def write(args):
+        root = rt.create_sandbox('dev-1').workspace_dir
+        (root / '.validation').mkdir()
+        (root / args['path']).write_text('checks')
+        (root / '.git').mkdir()
+        (root / '.git/HEAD').write_text('internal')
+        return ok()
+
+    path = '.validation/fact_check_report.md'
+    rt = FakeRuntime([call('delegate', {'agent': 'dev-1', 'task': 'write'}),
+                      call('write_file', {'path': path}), say('saved'), say('done')],
+                     tools=ALL_TOOLS, root=tmp_path, results={'write_file': write})
+    result = Team(rt, goal_policy=GoalPolicy()).assign('write')
+    assert result.ok and 'changed: ' + path in str(result.new_messages)
+    assert 'No visible deliverable' not in str(result.new_messages)
+    assert not result.delivery['files']
+    assert list(workspace_digest(rt, 'dev-1')) == [path]
+
+
+def test_consultation_facts_belong_to_the_goal_once(tmp_path):
+    rt = FakeRuntime([call('write_file', {'path': 'before'}),
+                      call('delegate', {'agent': 'dev-1', 'task': 'ask'}),
+                      call('ask_pm', {'question': 'which?'}), call('web_fetch', {'url': 'x'}),
+                      call('write_file', {'path': 'during'}), say('A'), say('done'),
+                      call('write_file', {'path': 'after'}), say('integrated')], tools=ALL_TOOLS, root=tmp_path)
+    events = []
+    result = Team(rt, goal_policy=GoalPolicy(), on_trace=events.append).assign('choose')
+    assert result.ok and result.progress.web_ok == 1
+    assert result.progress.successful_writes == ['before', 'during', 'after']
+    assert [e['progress']['web_ok'] for e in events if e['event'] == 'task_progress'] == [0, 1]

@@ -126,6 +126,7 @@ class _Waiting:
     """The lead's conversation while it waits in `delegate`, and what it answered meanwhile."""
 
     messages: list[dict]  # ready to continue: calls still in flight have a placeholder reply
+    consultations: list[TaskProgress]
     answered: list[tuple[str, str, str]] = field(default_factory=list)  # (asker, question, answer)
 
 
@@ -311,7 +312,7 @@ class Team:
             with self._lock:
                 if continuation is None:
                     self._goal_records[task_id] = {'agent_id': agent_id, 'text': text,
-                        'start': start, 'segments': [], 'checks': [], 'result': None,
+                        'start': start, 'segments': [], 'checks': [], 'consultations': [], 'result': None,
                         'participants': {agent_id}}
                 goal_data = self._goal_records[task_id]
                 start = goal_data['start']
@@ -334,7 +335,8 @@ class Team:
                     delivery, summary = delivery_handoff(task_id, res, inventory(self._rt, goal_data['participants'], agent_id))
                     res = dataclasses.replace(res, output=summary, delivery=delivery)
                     budget.freeze()
-                goal_data['result'] = res
+                with self._lock:
+                    goal_data['result'] = res
             self._log_task(kind, agent_id, task_id, start, text, res, continuation=continuation is not None)
             return res
         try:
@@ -350,7 +352,7 @@ class Team:
             # Compare this actor's visible files after sync, across all retries
             # and recoveries. Never count the delegator's incoming changes.
             if continuation is None:
-                before = workspace_digest(self._rt, agent_id)
+                before = workspace_digest(self._rt, agent_id) if budget else None
                 if kind == 'goal':
                     goal_data['before'] = before
             else:
@@ -401,19 +403,21 @@ class Team:
             # Still claimed, so no other task is writing to this workspace while it is saved.
             saved = self._save(agent_id, task_id, subject or text) if _keeps_work(res) else None
             progress = TaskProgress.combine(attempt_facts)
-            progress.compare_workspace(before, workspace_digest(self._rt, agent_id))
+            if budget and before is not None:
+                progress.compare_workspace(before, workspace_digest(self._rt, agent_id))
             progress.branch_saved = saved is not None and saved.ok
             if saved is not None and not saved.ok:
                 progress.branch_error = saved.output[:1000] or saved.error_type
             res = dataclasses.replace(res, progress=progress)
             if kind == 'goal':
-                goal_data['result'] = res
+                with self._lock:
+                    goal_data['result'] = res
             if kind == "subtask":
                 handoff = self._hand_off(agent_id, res, saved)
                 if budget and (res.supplementary_final or _loop_stuck(res)
                                or res.stop_reason in {'empty_final', 'max_steps', 'deadline'}):
                     budget.note_interruption(agent_id)
-                if budget and progress.changed_paths == []:
+                if budget and progress.changed_paths == [] and progress.deleted_paths == []:
                     handoff += ('\nNo visible deliverable files changed during this assignment. '
                                 'If an edit was required, verify it and implement missing work before delivery.')
                 res = dataclasses.replace(res, output=res.output + handoff)
@@ -633,7 +637,7 @@ class Team:
             self._waits.setdefault(ctx.agent_id, set()).update(names)
             planned = [(target, self._child_id(ctx.task_id), task) for target, task in jobs]
             if ctx.agent_id == self.lead:  # teammates may ask it questions while it waits
-                self._waiting[ctx.task_id] = _Waiting(_fork(ctx.messages))
+                self._waiting[ctx.task_id] = _Waiting(_fork(ctx.messages), ctx.consultations)
 
         def work(job: tuple[str, str, str]):
             target, sub_id, task = job
@@ -753,6 +757,15 @@ class Team:
             # A commitment can directly answer a teammate, with or without a delegation fork.
             res = self._attempt(self.members[self.lead], ctx.task_id, prompt, pm_consultation=True,
                                 fork=waiting.messages if waiting else None)
+            with self._lock:
+                record = self._goal_records.get(ctx.task_id.split('.')[0])
+                if record is not None:
+                    record['consultations'].append(res.progress)
+                    record['checks'].extend(res.tool_checks)
+                if waiting and res.progress is not None:
+                    # The lead was blocked on delegate. Merge its own side-run
+                    # facts at this point, before the next lead tool executes.
+                    waiting.consultations.append(res.progress)
             if waiting and res.ok:
                 # The next question in this delegation sees this one, and so does the lead's
                 # own task once `delegate` returns. The asker is still blocked here, so the

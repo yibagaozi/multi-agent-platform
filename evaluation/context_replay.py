@@ -11,10 +11,11 @@ from dataclasses import dataclass, field
 from math import ceil
 from pathlib import Path
 
-from orchestrator.agent import READ_TOOLS, STALLED_NOTICE, WORKSPACE_MUTATORS, _evidence_detail, read_range
-from orchestrator.context import compact_messages, message_size
+from orchestrator.agent import READ_TOOLS, STALLED_NOTICE, WORKSPACE_MUTATORS, _evidence_detail, _norm_path, read_range
+from orchestrator.context import _select_turns, compact_messages, handoff_chars, message_size
 
-STRATEGIES = {'S16': (16000, False), 'S80': (80000, False), 'S80L': (80000, True)}
+STRATEGIES = {'S16': (16000, 'excerpt'), 'S80': (80000, 'excerpt'),
+              'S80L': (80000, 'evict'), 'S80P': (80000, 'lazy')}
 WARNING = 'No visible deliverable files changed'
 
 
@@ -53,12 +54,13 @@ class Metrics:
 
         sizes = sorted(self.sizes)
         distribution = ' / '.join(str(sizes[ceil(len(sizes)*q)-1]) for q in (.5, .95, 1))
-        return (f'| {run} | {name} | {len(sizes)} | {ratio("reads")} | {ratio("notes")} | '
-                f'{ratio("edit")} | {distribution} | {self.counts["errors"]} |')
+        return (f'| {run} | {name} | {len(sizes)} | {ratio("reads")} | {ratio("range")} | '
+                f'{ratio("notes")} | {ratio("edit")} | {ratio("note_facts")} | {ratio("edit_facts")} | '
+                f'{distribution} | {self.counts["errors"]} |')
 
 
 def read_key(event):
-    return read_range(event['name'], event['args']), event['message']['content']
+    return event['message']['content'].replace('\r\n', '\n').strip()
 
 
 class Attempt:
@@ -71,8 +73,10 @@ class Attempt:
         self.refs = {}
         self.evidence = {}
         self.pages = defaultdict(set)
+        self.ranges = defaultdict(set)
         self.notes = Counter()
-        self.failed_edit = None
+        self.failed_edits = {}
+        self.last_visible = defaultdict(dict)
         self.shown = {}
         self.reads = {}
         self.read_count = 0
@@ -83,11 +87,14 @@ class Attempt:
         # calls in a single batch cannot have seen one another's output.
         self.pending.append(event)
         if event['ok'] and event['name'] in READ_TOOLS:
-            previous = self.pages.get(read_key(event))
-            if previous:
-                for name, metric in stats.items():
-                    metric.counts['reads_total'] += 1
-                    metric.counts['reads'] += bool(previous & self.shown[name])
+            original = (read_range(event['name'], event['args']), event['message']['content'])
+            for key, previous in [('reads', self.pages.get(read_key(event))), ('range', self.ranges.get(original))]:
+                if previous:
+                    for name, metric in stats.items():
+                        metric.counts[key + '_total'] += 1
+                        metric.counts[key] += bool(previous & self.shown[name])
+                        if key == 'reads':
+                            metric.counts[event['name'] + '_repeats'] += 1
 
     def request(self, event, stats):
         raw = event['raw_messages']
@@ -110,23 +117,30 @@ class Attempt:
                 self.evidence[eid] = dict(name=name, ok=ok, detail=_evidence_detail(name, args))
             if ok and name in WORKSPACE_MUTATORS:
                 self.reads.clear()
+            if ok and read_key(tool):
+                self.pages[read_key(tool)].add(i)
             if ok and name in READ_TOOLS:
                 self.read_count += 1
-                self.pages[read_key(tool)].add(i)
                 self.reads[i] = read_range(name, args)
+                self.ranges[self.reads[i], message['content']].add(i)
             if name == 'delegate':
                 self.notes[message['tool_call_id']] += message['content'].count(WARNING)
-            if not ok and name in ('write_file', 'update_file'):
-                self.failed_edit = i
+            if name in ('write_file', 'update_file'):
+                path = _norm_path(args['path']) if isinstance(args, dict) and args.get('path') else None
+                self.evidence[eid]['edit_path'] = path
+                if ok and path:
+                    self.failed_edits = {j: p for j, p in self.failed_edits.items() if p != path}
+                elif not ok:
+                    self.failed_edits[i] = path
         self.pending.clear()
         self.cursor = len(raw)
-        for label, (limit, lazy) in STRATEGIES.items():
+        for label, (limit, mode) in STRATEGIES.items():
             seen = self.ever_shown[label]
             abbreviated = {v for k, v in previous_reads.items() if k not in seen}
             abbreviated -= {v for k, v in previous_reads.items() if k in seen}
             priority = {i for i in added if self.reads.get(i) in abbreviated}
             shown = set()
-            messages = self._view(event, limit, lazy, priority, shown, read_turn)
+            messages = self._view(event, limit, mode, priority, shown, read_turn)
             self.shown[label] = shown
             seen.update(shown)
             seen.update(i for i in added if i in self.reads and self.reads[i][0] == 'read_file'
@@ -142,26 +156,57 @@ class Attempt:
                     visible[m['tool_call_id']] += m['content'].count(WARNING)
             c['notes_total'] += sum(self.notes.values())
             c['notes'] += sum((visible & self.notes).values())
-            if self.failed_edit is not None:
+            if self.failed_edits:
                 c['edit_total'] += 1
-                c['edit'] += self.failed_edit in shown
+                c['edit'] += max(self.failed_edits) in shown
+            # Freeze each fact's last observation when its path is fixed or
+            # the attempt ends. Long attempts then carry no extra weight.
+            for key, count in self.notes.items():
+                for n in range(count):
+                    self.last_visible[label]['note_facts', key, n] = n < visible[key]
+            for i in self.failed_edits:
+                self.last_visible[label]['edit_facts', i] = i in shown
 
-    def _view(self, event, limit, lazy, priority, shown, read_turn):
+    def finish(self, stats):
+        for label, facts in self.last_visible.items():
+            for key, visible in facts.items():
+                stats[label].counts[key[0] + '_total'] += 1
+                stats[label].counts[key[0]] += visible
+
+    def _view(self, event, limit, mode, priority, shown, read_turn):
         raw, actual = event['raw_messages'], event['messages']
         retry = event.get('final_response_retry', False)
-        # Keep the independent supplementary handoff cap in all arms.
         tail = []
         if not retry and actual[-1]['role'] == 'user' and actual[-1] != raw[-1]:
             tail = [actual[-1]]
+            if actual[-2].get('content') == STALLED_NOTICE:
+                tail.insert(0, actual[-2])
         # The standard loop reserves room even on a read turn that does not
         # end up needing a warning. Keep the recorded warning decision fixed.
         reserve = sum(map(message_size, tail))
-        if read_turn and self.read_count >= 3 and event.get('tools'):
-            reserve = max(reserve, message_size({'role': 'user', 'content': STALLED_NOTICE}))
+        if (read_turn and self.read_count >= 3 and event.get('tools')
+                and not any(m.get('content') == STALLED_NOTICE for m in tail)):
+            reserve += message_size({'role': 'user', 'content': STALLED_NOTICE})
         extra = message_size(actual[0]) - message_size(raw[0]) + reserve
+        max_chars = handoff_chars(raw, self.first_new, limit, mode == 'lazy') if retry else max(1, limit - extra)
+        if mode == 'evict':
+            # Freeze the stage-0 eviction-only baseline for comparison.
+            selected = dict(enumerate(raw))
+            note = None
+            if sum(map(message_size, raw)) > max_chars:
+                selected, note = _select_turns(raw, self.first_new, self.evidence, max_chars)
+            if sum(map(message_size, selected.values())) <= max_chars:
+                shown.update(i for i, m in selected.items() if m['role'] == 'tool')
+                messages = [selected[i] for i in sorted(selected)]
+                if note and len(messages) < len(raw):
+                    messages.insert(1, note)
+                messages[0] = actual[0]
+                if retry:
+                    messages[-1] = actual[-1]
+                return messages + tail
         messages = compact_messages(
-            raw, self.first_new, self.refs, self.evidence, lazy=lazy, shown=shown,
-            max_chars=6000 if retry else max(1, limit - extra),
+            raw, self.first_new, self.refs, self.evidence, lazy=mode == 'lazy', shown=shown,
+            max_chars=max_chars,
             result_chars=350 if retry else 1000, priority=priority,
             page_chars=None if retry else limit // 2)
         messages[0] = actual[0]
@@ -186,7 +231,9 @@ def replay(run):
                 elif kind == 'tool_result':
                     attempts[aid].tool(event, stats)
                 elif kind == 'agent_finish':
-                    attempts.pop(aid, None)
+                    attempts.pop(aid).finish(stats)
+        for attempt in attempts.values():
+            attempt.finish(stats)
     if not stats['S16'].sizes:
         raise ValueError(f'No recorded model requests under {run}')
     return stats
@@ -197,9 +244,9 @@ def main():
     parser.add_argument('runs', nargs='+', type=Path)
     runs = parser.parse_args().runs
     total = {key: Metrics() for key in STRATEGIES}
-    print('| Run | Strategy | Requests | Repeated reads visible | Delegate warnings | Latest failed edit '
-          '| Message chars p50 / p95 / max | Pair errors |')
-    print('|---|---|---:|---:|---:|---:|---:|---:|')
+    print('| Run | Strategy | Requests | Content repeats | Same range | Warnings/request | Latest failed edit/request '
+          '| Warnings/fact | Failed edits/fact | Message chars p50 / p95 / max | Pair errors |')
+    print('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
     for run in runs:
         for key, metric in replay(run).items():
             print(metric.row(run.name, key))
@@ -208,8 +255,10 @@ def main():
     if len(runs) > 1:
         for key, metric in total.items():
             print(metric.row('Total', key))
-    print('\nWarnings and latest failed edits are measured per subsequent request in the same attempt. '
-          'Sizes sum serialized message characters, excluding tool schemas. Supplementary calls keep the 6000-char cap.')
+    print('\nContent repeats compare nonempty successful outputs across tools on earlier turns (trimmed, CRLF normalized). '
+          'Facts are scored at their last request before a successful edit of that path or attempt end. '
+          'Sizes sum serialized message characters, excluding tool schemas. S80P reserves 6000 characters '
+          'for supplementary history in addition to the fixed prompt, within the context limit.')
 
 
 if __name__ == '__main__':
