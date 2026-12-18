@@ -56,13 +56,15 @@ READ_FOOTER = re.compile(
 
 # This text is all the model sees about when to ask, so it steers how often runs pause.
 ASK_HUMAN_DESCRIPTION = (
-    "Ask the human a question and pause until they reply. Use it only when you cannot do the "
-    "task correctly without their input: the request is ambiguous in a way that changes the "
-    "result, or you need something only they know (a preference, a target repo or branch, an "
-    "account). Don't ask about anything your other tools can find out, and don't ask for "
-    "permission to run a tool; risky actions are confirmed with the human automatically. For "
-    "small choices, pick a sensible default, say what you assumed, and keep going. Ask one "
-    "specific question, and offer options when there are any."
+    "Ask the human requester a question and pause until they reply. The requester expects to be "
+    "consulted about the request itself: before you commit to an approach, ask about open points "
+    "that would change the result, such as rules or edge cases the request leaves unclear, sources "
+    "that conflict or look outdated, audience, scope or emphasis, and risk tolerance or timing, "
+    "especially where the request invites questions. Put them in one message as a short numbered "
+    "list, each with the default you will use if they do not say, then continue with their "
+    "answers. If no one answers, go ahead with your defaults and state them in the delivery. "
+    "Don't ask about anything your other tools can find out, and don't ask for permission to run "
+    "a tool; risky actions are confirmed with the human automatically."
 )
 
 CUT_OFF_NOTICE = (

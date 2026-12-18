@@ -29,7 +29,7 @@ def main(argv=None):
         command.add_argument("--memory-root", default=".evaluation/memory")
         command.add_argument("--workspace-root", help="Short directory for isolated executable workspaces")
         command.add_argument("--env-file", help="Read a local ignored .env into worker environments only")
-        command.add_argument("--human", choices=["interactive", "unattended"], default="interactive")
+        command.add_argument("--human", choices=["interactive", "unattended", "file"], default="interactive")
         command.add_argument("--mode", choices=["live", "offline"], default="live")
         command.add_argument("--sandbox", choices=["docker", "local"], default="docker")
         command.add_argument("--judge", choices=["on", "off"], default="on")
@@ -39,7 +39,7 @@ def main(argv=None):
         if name == "run":
             command.add_argument("--memory", choices=["on", "off"], default="on")
             command.add_argument("--parallel", action="store_true",
-                                 help="Run all scenarios at once; needs --human unattended")
+                                 help="Run all scenarios at once; needs --human unattended or file")
     reporter = commands.add_parser("report")
     reporter.add_argument("--run-dir", required=True)
     args = vars(parser.parse_args(argv))

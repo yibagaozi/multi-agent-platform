@@ -25,7 +25,9 @@ delegate or finish. Use git_merge(branch="agent-id") to bring in a teammate's wo
 Code you run is offline with Python 3 and pytest only: no pip install and no Node.js.
 web_search and web_fetch, where you have them, still reach the web.
 
-If you lead: plan briefly, then hand out the work so teammates work in parallel, giving each
+If you lead: first check the request for open points that would change the result and, if
+there are any, ask the requester about them once with ask_human (numbered, each with your
+default). Then plan briefly and hand out the work so teammates work in parallel, giving each
 a self-contained brief with inputs and expected outputs. Do not redo a teammate's checks;
 merge their branches, run one quick end-to-end check, then git_submit and git_publish so main
 holds the deliverables, and report.
@@ -317,7 +319,7 @@ def run_scenario(scene: dict, runtime, directory: Path, *, run_id: str,
             row["consolidation"] = (store.consolidate(
                 row["agent_id"], tid, acceptance=learning_status,
                 evidence=_memory_evidence(task_traces, row, learning_status,
-                                          human_confirmed=human_mode == "interactive"), chat=runtime.chat)
+                                          human_confirmed=human_mode in {"interactive", "file"}), chat=runtime.chat)
                 if consolidate_enabled else {"status": "disabled", "added": []})
             persist()
         recorder.stage = "execution"
@@ -357,7 +359,11 @@ def main(argv=None):
         if job["mode"] == "offline":
             from .offline import ScriptedRuntime
             runtime = ScriptedRuntime(runtime, job["scene"].get("offline_responses", {}))
-        human = terminal_human if job["human"] == "interactive" else auto_human()
+        if job["human"] == "file":
+            from .file_human import file_human
+            human = file_human(directory)
+        else:
+            human = terminal_human if job["human"] == "interactive" else auto_human()
         result = run_scenario(job["scene"], runtime, directory, run_id=job["run_id"],
                               memory_root=Path(job["memory_root"]), memory_enabled=job["memory"] == "on",
                               judge_enabled=job["judge"] == "on", consolidate_enabled=job["consolidate"] == "on",
