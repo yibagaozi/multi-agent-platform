@@ -84,6 +84,11 @@ def primary_files(files, limit=5):
     return selected[:limit], len(selected)
 
 
+def _clip(text, limit):
+    text = ' '.join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
 def handoff(task_id, result, observed):
     verification = getattr(result, 'verification', None)
     data = {**observed, 'task_id': task_id, 'source': 'program', 'execution_ok': result.ok,
@@ -121,6 +126,15 @@ def handoff(task_id, result, observed):
         if verification.get('unknowns'):
             vparts.append('未知项：' + '; '.join(verification['unknowns'])[:120])
         lines.append('；'.join(vparts))
+        if verification.get('open_issues'):
+            lines.append('声明的未解决问题：')
+            lines.extend(f'- {_clip(item, 200)}' for item in verification['open_issues'][:8])
+    outstanding = getattr(result, 'outstanding_issues', None) or []
+    if outstanding:
+        # Reported back by a teammate's check and never named as fixed or open: do not let them vanish.
+        data['outstanding_issues'] = outstanding
+        lines.append('队友复核报告的问题，交付前未确认处理：')
+        lines.extend(f"- {item['id']}（{item['from']}）：{_clip(item['text'], 200)}" for item in outstanding)
     if data['errors']:
         lines.append(f"文件清单采集异常：{len(data['errors'])} 项，详见报告。")
     lines.append('完整清单和检查记录见交付文件/报告；文件存在不等于验收通过。')

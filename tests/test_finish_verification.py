@@ -568,3 +568,58 @@ def test_unaccounted_issue_is_carried_into_the_delivery_when_no_retry_is_left(tm
     assert res.ok and res.verification['status'] == 'verified'
     assert any(issue.startswith('R1 (reported by dev-1, not addressed') for issue in res.verification['open_issues'])
     assert 'not addressed before delivery' in res.output and 'index holdings' in res.output
+
+
+def test_issue_ids_count_only_at_the_start_of_an_entry():
+    from orchestrator.finish import named_issue_ids
+    assert named_issue_ids(['R2: kept R1 wording']) == {'R2'}
+    assert named_issue_ids(['Cloudflare R2 bucket unavailable']) == set()
+    assert named_issue_ids(['R1已修复', 'R3, R4 - both sourced', '[R5] left open']) == {'R1', 'R3', 'R4', 'R5'}
+    assert named_issue_ids(['R10: fixed']) == {'R10'}
+
+
+def test_last_call_finish_missing_a_reported_issue_is_delivered_with_it_carried(tmp_path):
+    # Two calls only: the lead's finish on its last call cannot be rejected and retried.
+    scripts = {
+        'pm': [call('delegate', {'assignments': [{'agent': 'dev-1', 'task': 'check the figures'}]}),
+               finish_call('Delivered')],
+        'dev-1': [call(FINISH, {'summary': 'Figures checked', 'artifacts': [], 'checks': [],
+                                'open_issues': ['Section 1 claim about index holdings is unsourced']})],
+    }
+    rt = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts, root=tmp_path)
+    team = Team(rt, spec_overrides={'completion': 'finish', 'max_steps': 2})
+    res = team.assign('Write the proposal')
+    assert res.stop_reason == 'final_answer'
+    assert any(issue.startswith('R1 (reported by dev-1') for issue in res.verification['open_issues'])
+    assert res.outstanding_issues == []
+
+
+def test_issues_a_stopped_teammate_never_handled_reach_the_lead(tmp_path):
+    # pm -> qa -> dev-1: dev-1 reports an issue, qa runs out of steps without finishing.
+    scripts = {
+        'pm': [call('delegate', {'assignments': [{'agent': 'qa', 'task': 'review the release'}]}),
+               finish_call('Delivered', open_issues=['R2: dev-1 finding still open', 'R1: qa stopped early'])],
+        'qa': [call('delegate', {'assignments': [{'agent': 'dev-1', 'task': 'check the figures'}]}),
+               call('read_file', {'path': 'a.txt'}), call('read_file', {'path': 'b.txt'})],
+        'dev-1': [call(FINISH, {'summary': 'Figures checked', 'artifacts': [], 'checks': [],
+                                'open_issues': ['Section 1 claim about index holdings is unsourced']})],
+    }
+    rt = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts, root=tmp_path)
+    team = Team(rt, subtask_retries=0, spec_overrides={'completion': 'finish', 'max_steps': 3})
+    res = team.assign('Ship the release')
+    lead = [c for c in rt.chat_calls if c['agent_id'] == 'pm']
+    handback = next(m['content'] for m in lead[1]['messages'] if m['role'] == 'tool')
+    assert 'R1 (dev-1 via qa): Section 1 claim about index holdings is unsourced' in handback
+    assert res.ok and res.verification['status'] == 'verified'
+
+
+def test_program_handoff_lists_issues_no_finish_accounted_for(tmp_path):
+    from orchestrator.agent import RunResult
+    from orchestrator.delivery import handoff
+    res = RunResult(ok=False, stop_reason='max_steps', output='', steps=3, duration_ms=0, usage={},
+                    verification={'status': 'unverified', 'open_issues': ['R2: tests still flaky']},
+                    outstanding_issues=[{'id': 'R1', 'from': 'qa', 'text': 'claim is unsourced'}])
+    observed = {'files': [], 'truncated': False, 'errors': []}
+    data, text = handoff('t1', res, observed)
+    assert 'R2: tests still flaky' in text and 'R1（qa）：claim is unsourced' in text
+    assert data['outstanding_issues'][0]['id'] == 'R1'

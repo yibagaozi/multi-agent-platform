@@ -52,7 +52,7 @@ FINISH_SCHEMA = {
                     "description": (
                         "Teammate-reported issues (IDs R1, R2, ...) you fixed, each with what you "
                         "changed, e.g. 'R1: removed the unsourced claim'. Every reported ID must "
-                        "appear here or in open_issues."
+                        "start an entry here or in open_issues (e.g. 'R2: still unverified, because ...')."
                     ),
                 },
             },
@@ -66,7 +66,36 @@ _PLACEHOLDER_RE = re.compile(
     re.I,
 )
 _MAX_INSPECT_BYTES = 2 * 1024 * 1024
-_ISSUE_ID_RE = re.compile(r"\bR\d+\b")
+# An issue entry names the reported IDs it answers at its start: "R1: ...", "R1, R2 - ...",
+# "[R3] ...", "R1已修复". IDs later in the text ("R2: kept R1's wording", "Cloudflare R2") do not count.
+_LEADING_ISSUE_IDS_RE = re.compile(
+    r"^[\s\[(*•-]*(R\d+(?!\d)(?:(?:\s*(?:,|/|&|\+|、|和|and)\s*|\s+)R\d+(?!\d))*)", re.I)
+_ISSUE_ID_RE = re.compile(r"R\d+(?!\d)", re.I)
+
+
+def named_issue_ids(entries) -> set[str]:
+    """The reported-issue IDs (R1, R2, ...) that entries name at their start."""
+    named: set[str] = set()
+    for entry in entries:
+        match = _LEADING_ISSUE_IDS_RE.match(str(entry))
+        if match:
+            named.update(item.upper() for item in _ISSUE_ID_RE.findall(match.group(1)))
+    return named
+
+
+def outstanding_issues(reported, verification: dict | None) -> list[dict]:
+    """Reported issues a run ends without naming in its finish, so whoever reads the result still sees them."""
+    ver = verification or {}
+    named = named_issue_ids([*(ver.get("resolved_issues") or ()), *(ver.get("open_issues") or ())])
+    return [dict(item) for item in reported or () if item["id"] not in named]
+
+
+def issue_reminder(reported, limit: int = 12) -> str:
+    """Closing-phase reminder listing every pending reported-issue ID."""
+    shown = "; ".join(f"{item['id']} ({item['from']}): {_short(item['text'], 80)}" for item in reported[:limit])
+    rest = [item["id"] for item in reported[limit:]]
+    return ("Teammate-reported issues to account for in finish: put each ID in resolved_issues if fixed, "
+            "otherwise in open_issues: " + shown + (f"; also {', '.join(rest)}" if rest else ""))
 
 
 @dataclass
@@ -313,7 +342,7 @@ def verify_finish(
     # A teammate's check is only useful if its findings reach the delivery: each reported issue
     # must be named as fixed (resolved_issues) or as still open (open_issues).
     resolved_issues = list(resolved_issues or [])
-    named = set(_ISSUE_ID_RE.findall(" ".join([*resolved_issues, *open_issues])))
+    named = named_issue_ids([*resolved_issues, *open_issues])
     unaccounted = [item for item in reported_issues or () if item["id"] not in named]
     issue_fails = [
         f"teammate-reported issue {item['id']} ({item['from']}) not accounted for: {_short(item['text'], 160)}; "

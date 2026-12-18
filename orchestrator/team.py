@@ -313,6 +313,7 @@ class Team:
             self._budgets.clear()
             self._goal_records.clear()
             self._task_before.clear()
+            self._reported_issues.clear()
 
     # --- running tasks --------------------------------------------------------------------
 
@@ -366,7 +367,8 @@ class Team:
                     raise ValueError('原任务没有剩余补做额度；不会创建新目标或重置预算。请查看现有交付摘要。')
             attempts = 1 + (self.subtask_retries if kind == "subtask" else 0)
             prompt = (recovery_prompt(self._rt, goal_data, task_id, continuation,
-                                      completion=member.agent.spec.completion) if continuation is not None else
+                                      completion=member.agent.spec.completion,
+                                      reported_issues=self._issues(task_id)) if continuation is not None else
                       text + sync_workspace(self._rt, agent_id, task_id, base))
             # Compare this actor's visible files after sync, across all retries
             # and recoveries. Never count the delegator's incoming changes.
@@ -407,7 +409,8 @@ class Team:
                     in_recovery = True
                     seg_before = workspace_digest(self._rt, agent_id)
                     res = self._attempt(member, task_id, recovery_prompt(self._rt, goal_data, task_id,
-                                                        completion=member.agent.spec.completion),
+                                                        completion=member.agent.spec.completion,
+                                                        reported_issues=self._issues(task_id)),
                                         max_steps=budget.policy.recovery_calls)
                     seg_after = workspace_digest(self._rt, agent_id)
                     record_segment(goal_data, task_id, res, self._on_trace)
@@ -449,13 +452,16 @@ class Team:
             record = self._goal_records.get(task_id.split('.')[0])
             return record['evidence'] if record else None
 
+    def _issues(self, task_id: str) -> list[dict]:
+        with self._lock:
+            return [dict(item) for item in self._reported_issues.get(task_id, [])]
+
     def _verification_context(self, task_id: str) -> dict:
         root = task_id.split('.')[0]
         with self._lock:
             before = self._task_before.get(task_id)
             record = self._goal_records.get(root)
-            reported = [dict(item) for item in self._reported_issues.get(task_id, [])]
-        return {**verification_context(before, record, task_id), 'reported_issues': reported}
+        return {**verification_context(before, record, task_id), 'reported_issues': self._issues(task_id)}
 
     def _can_delegate(self, agent_id: str, task_id: str) -> bool:
         """Whether at least one delegation target could pass depth, cycle and budget checks."""
@@ -691,14 +697,19 @@ class Team:
                         record = self._goal_records.get(ctx.task_id.split('.')[0])
                         if record is not None:
                             record['interrupted_subtasks'].append(note)
+        # A teammate's open issues, plus anything its own teammates reported that it never named
+        # (it stopped early, or finished without accounting for them), become this agent's issues,
+        # renumbered here: a child's R1 is a different issue from this agent's R1.
         reported = [(target, sub_id, text) for target, sub_id, res in results
                     for text in (res.verification or {}).get('open_issues') or []]
+        reported += [(f"{item['from']} via {target}", sub_id, item['text'])
+                     for target, sub_id, res in results for item in res.outstanding_issues]
         if reported:
             with self._lock:
                 issues = self._reported_issues.setdefault(ctx.task_id, [])
                 added = []
-                for target, sub_id, text in reported:
-                    added.append({'id': f'R{len(issues) + 1}', 'from': target, 'subtask': sub_id, 'text': text})
+                for source, sub_id, text in reported:
+                    added.append({'id': f'R{len(issues) + 1}', 'from': source, 'subtask': sub_id, 'text': text})
                     issues.append(added[-1])
             lines = "\n".join(f"- {item['id']} ({item['from']}): {_clip(item['text'], 400)}" for item in added)
             parts.append("Issues your teammates reported back:\n" + lines + "\nBefore you deliver, fix each one "

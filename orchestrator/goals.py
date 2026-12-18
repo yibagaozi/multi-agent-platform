@@ -89,6 +89,7 @@ def recovery_prompt(
     instruction: str | None = None,
     *,
     completion: str = 'finish',
+    reported_issues: list[dict] | None = None,
 ) -> str:
     """Build a gap-driven recovery brief from the last segment's verification report and TaskProgress."""
     observed = inventory(runtime, goal_data['participants'], goal_data['agent_id'])
@@ -137,6 +138,11 @@ def recovery_prompt(
         notes += '\n'.join(f'- {entry}' for entry in interrupted[-6:]) + '\n'
     if gaps:
         notes += 'Concrete gaps to resolve:\n' + '\n'.join(f'- {g}' for g in gaps) + '\n'
+    if reported_issues and completion == 'finish':
+        notes += ('Issues teammates reported (fix them first; in finish, start an entry of resolved_issues '
+                  'with each fixed ID and an entry of open_issues with each ID left open):\n'
+                  + '\n'.join(f"- {item['id']} ({item['from']}): {item['text'][:300]}"
+                               for item in reported_issues) + '\n')
     if previous is not None and previous.output:
         notes += f'Previous handoff: {previous.output[:400]}\n'
 
@@ -148,7 +154,7 @@ def recovery_prompt(
         + (f"Additional human instruction: {instruction}\n" if instruction else '')
         + 'This is bounded recovery, not fresh research. Preserve completed files, resolve the gaps above '
           '(merge saved teammate branches, fix failed edits or failing tests), run one focused check, '
-          + ('then call finish(summary, artifacts, checks, open_issues) (or return a concise final handoff '
+          + ('then call finish(summary, artifacts, checks, open_issues, resolved_issues) (or return a concise final handoff '
              'with exact limitations and saved paths if unable to finish). ' if completion == 'finish' else
              'then reply with a concise final handoff: saved paths, checks run and exact limitations. ')
           + 'Do not delegate, browse, delete, '

@@ -29,9 +29,9 @@ from .contracts import LLMResponse, RuntimeAPI, ToolResult
 from .tracing import TraceCallback, emit
 from .context import compact_messages, merge_user_messages, message_size
 from .delivery import handoff as delivery_handoff, inventory as delivery_inventory, workspace_digest
-from .finish import (FINISH, FINISH_SCHEMA, carry_unaccounted_issues, format_rejection, parse_finish_args,
-                     verify_finish)
-from .progress import TaskProgress, _norm_path as _workspace_path, _short
+from .finish import (FINISH, FINISH_SCHEMA, carry_unaccounted_issues, format_rejection, issue_reminder,
+                     outstanding_issues, parse_finish_args, verify_finish)
+from .progress import TaskProgress, _norm_path as _workspace_path
 from .evidence import EvidenceData, EvidenceStore, recent_evidence
 
 log = logging.getLogger(__name__)
@@ -225,6 +225,7 @@ class RunState:
     finish_rejections: int = 0
     last_finish_reject_err: str | None = None
     final_only_reason: StopReason = "max_steps"
+    calls_left: int = 2  # model calls left when the current reply was requested, that one included
     pm_consultation: bool = False
     progress: TaskProgress = field(default_factory=TaskProgress)
     before_digest: dict | None = None
@@ -254,6 +255,8 @@ class RunResult:
     attempts: list[dict] = field(default_factory=list)
     progress: TaskProgress | None = None
     verification: dict | None = None
+    # Teammate-reported issues (id, from, text) this run's delivery did not name as fixed or open.
+    outstanding_issues: list[dict] = field(default_factory=list)
 
     @property
     def waiting_for_human(self) -> bool:
@@ -502,6 +505,8 @@ class Agent:
             state.final_only = time_final or bool(self.spec.finalize_steps and left <= 1)
             if state.final_only:
                 left = 1
+            state.calls_left = left
+            if state.final_only:
                 state.final_only_reason = 'goal_deadline' if time_final else ('max_steps' if local_last else 'goal_budget')
             use_finish = self.spec.completion == 'finish' and not state.pm_consultation
             blocked = set()
@@ -537,10 +542,7 @@ class Agent:
                            + f'; calls left for this attempt including this call: {left}. ' + phase_msg)
                 reported = self._reported_issues(state) if use_finish and (closing or state.final_only) else []
                 if reported:
-                    control += ('\nTeammate-reported issues to account for in finish (resolved_issues if fixed, '
-                                'otherwise open_issues): ' + '; '.join(
-                                    f"{item['id']} ({item['from']}): {_short(item['text'], 120)}"
-                                    for item in reported[-8:]))
+                    control += '\n' + issue_reminder(reported)
             if state.written and (self.spec.context_chars or self.spec.finalize_steps or budget):
                 shown_paths = state.written[-12:]
                 written_json = json.dumps(shown_paths, ensure_ascii=False)
@@ -751,7 +753,8 @@ class Agent:
             reported_issues=vctx.get("reported_issues", []),
             resolved_issues=parsed.get("resolved_issues", []),
         )
-        can_retry = (state.finish_rejections < 2 and not state.final_only
+        # A rejection only helps if another model call can follow; otherwise deliver as unverified.
+        can_retry = (state.finish_rejections < 2 and not state.final_only and self._can_call_again(state, start)
                      and (source == "finish_tool" or not state.text_fallback_rejected and left > 1))
         if report.unaccounted_issues and not can_retry:
             # No further attempt: deliver, but never drop a teammate's reported problem silently.
@@ -760,14 +763,13 @@ class Agent:
                       "addressed before delivery:\n" + "\n".join(f"- {line}" for line in carried)}
         data = report.to_dict()
         if report.hard_fails:
-            if source == "finish_tool" and state.finish_rejections < 2 and not state.final_only:
+            if source == "finish_tool" and can_retry:
                 state.finish_rejections += 1
                 self._trace(state, "finish_verification", accepted=False, unverified=False, report=data)
                 self._record(state, call_id or "", FINISH, raw_args,
                              _error("verification_failed", format_rejection(report)))
                 return None
-            if (source == "text_fallback" and not state.text_fallback_rejected
-                    and state.finish_rejections < 2 and not state.final_only and left > 1):
+            if source == "text_fallback" and can_retry:
                 state.text_fallback_rejected = True
                 state.finish_rejections += 1
                 self._trace(state, "finish_verification", accepted=False, unverified=False, report=data)
@@ -795,6 +797,13 @@ class Agent:
         state.progress.verification_note = report.fact_summary()
         return self._finish(state, start, True, "final_answer", parsed["summary"], verification=data)
 
+    def _can_call_again(self, state: RunState, start: float) -> bool:
+        """Whether the loop can make another model call after this one: steps, shared calls, time."""
+        if state.calls_left <= 1 or self._past_deadline(state, start):
+            return False
+        budget = self._budget_provider(state.task_id) if self._budget_provider else None
+        return not (budget and budget.seconds_left() <= 0)
+
     def _reported_issues(self, state: RunState) -> list[dict]:
         if not self._verification_provider:
             return []
@@ -808,11 +817,6 @@ class Agent:
             observed = delivery_inventory(self._rt, [state.agent_id], state.agent_id)
             delivery, summary = delivery_handoff(state.task_id, partial, observed)
             partial = replace(partial, output=summary, delivery=delivery)
-        reported = [] if verification is not None else self._reported_issues(state)
-        if reported:  # no finish named them, so the handoff must
-            partial = replace(partial, output=partial.output + "\n\nIssues teammates reported, resolution not "
-                              "confirmed:\n" + "\n".join(f"- {item['id']} ({item['from']}): {item['text']}"
-                                                           for item in reported))
         return partial
 
     def _suspend(self, state: RunState, request: HumanRequest, start: float) -> RunResult:
@@ -835,10 +839,12 @@ class Agent:
         verification: dict | None = None,
     ) -> RunResult:
         state.active_ms += int((self._clock() - start) * 1000)
+        outstanding = [] if suspension else outstanding_issues(self._reported_issues(state), verification)
         self._trace(state, "agent_pause" if suspension else "agent_finish", ok=ok,
                     stop_reason=reason, output=output, active_ms=state.active_ms,
                     usage=state.usage, new_messages=state.messages[state.first_new:],
-                    verification=verification)
+                    verification=verification,
+                    **({'outstanding_issues': [item['id'] for item in outstanding]} if outstanding else {}))
         return RunResult(
             ok=ok,
             stop_reason=reason,
@@ -854,6 +860,7 @@ class Agent:
             tool_checks=[{'tool': item.name, 'ok': item.ok, 'error_type': item.error_type,
                           'output': item.output_excerpt, 'attempt_id': state.attempt_id}
                          for item in state.outcomes if item.name in {'run_tests', 'run_python'}],
+            outstanding_issues=outstanding,
         )
 
     def _chat(self, state: RunState, start: float, messages, schemas, budget):
@@ -1081,7 +1088,8 @@ class Agent:
             content += (
                 "\nTo complete the task, call finish(summary, artifacts, checks, open_issues) alone "
                 "after all edits and checks. Only list real workspace paths and checks actually run; "
-                "put unresolved gaps or failing checks in open_issues."
+                "put unresolved gaps or failing checks in open_issues. If teammates reported issues "
+                "(R1, R2, ...), start an entry of resolved_issues or open_issues with each ID."
             )
         return {"role": "system", "content": content}
 
