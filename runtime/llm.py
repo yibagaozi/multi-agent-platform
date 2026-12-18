@@ -87,7 +87,15 @@ def chat(messages: list[dict], tools: list[dict] | None = None,
         log(ok=False, error_type="network_error", output=exc)
         raise
 
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if cached is None:
+        cached = usage.get("cached_tokens")
+    if cached is None:
+        cached = usage.get("prompt_cache_hit_tokens")
     usage = {key: usage.get(key, 0) for key in ("prompt_tokens", "completion_tokens")}
+    if type(cached) is int and cached >= 0:  # Missing differs from a reported cache miss.
+        usage["cached_tokens"] = cached
     calls = [
         {"id": call["id"], "name": call["function"]["name"],
          "args": _arguments(call["function"]["arguments"])}

@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from .metrics import summarize
+from .metrics import add_tokens, summarize
 from .recording import write_json
 
 
@@ -24,9 +24,7 @@ def generate_report(run_dir: str | Path) -> dict:
         scenarios.append(scene)
         records.extend({**row, "scenario_id": sid} for row in scene.get("records", []))
         for stage, usage in scene.get("tokens", {}).items():
-            total = tokens.setdefault(stage, {"prompt_tokens": 0, "completion_tokens": 0})
-            for key in total:
-                total[key] += usage.get(key, 0)
+            add_tokens(tokens.setdefault(stage, {}), usage)
         for stage, duration in scene.get("overhead_ms", {}).items():
             overhead[stage] = overhead.get(stage, 0) + duration
     summary = summarize(records)
@@ -56,6 +54,7 @@ def generate_report(run_dir: str | Path) -> dict:
               "This is provisional when any goals remain unjudged, blocked, or have review errors.", "",
               f"Execution wall time (goal tasks only, including human waits): {summary['execution_wall_ms']} ms.", "",
               "## Tokens by stage", "", "```json", json.dumps(tokens, indent=2), "```", "",
+              "When reported, cached_tokens counts prompt tokens served from cache. Missing values indicate unavailable usage data.", "",
               "Additional validation/review/consolidation call time (ms): " + json.dumps(overhead) + ".", "",
               "Execution failure modes: " + json.dumps(summary["execution_failure_modes"]) + ".", "",
               "## Tasks", ""]

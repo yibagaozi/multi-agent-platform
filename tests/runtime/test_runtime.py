@@ -315,3 +315,23 @@ def test_config_reads_both_variable_names(env, url, key, model):
     project = Path(__file__).parents[2]
     done = subprocess.run([sys.executable, "-c", code], cwd=project, env=clean, capture_output=True, text=True, check=True)
     assert done.stdout.split() == [url, key, model]
+
+
+@pytest.mark.parametrize('extra, expected', [
+    ({'prompt_tokens_details': {'cached_tokens': 6}, 'cached_tokens': 8}, 6),
+    ({'cached_tokens': 0}, 0),
+    ({'prompt_cache_hit_tokens': 2}, 2),
+    ({'prompt_tokens_details': None, 'cached_tokens': 4}, 4),
+    ({'cached_tokens': None, 'prompt_cache_hit_tokens': 5}, 5),
+    ({'prompt_tokens_details': {'cached_tokens': None}}, None),
+])
+def test_prompt_cache_usage_reaches_event_and_response(monkeypatch, extra, expected):
+    chunks = json.loads(json.dumps(STREAM))
+    chunks[-1]['usage'].update(extra)
+    fake_stream(monkeypatch, chunks)
+    response = runtime.chat([{'role': 'user', 'content': 'hi'}])
+    event = json.loads(config.EVENT_LOG.read_text().splitlines()[-1])
+    usage = {'prompt_tokens': 10, 'completion_tokens': 5}
+    if expected is not None:
+        usage['cached_tokens'] = expected
+    assert event['tokens'] == response.usage == usage

@@ -107,17 +107,41 @@ class GoalBudget:
                 self.base_calls += 1
             return None
 
+    def can_web(self, agent_id):
+        with self.lock:
+            return (self.phase != 'recovery' and self.web_calls < self.policy.max_web_calls
+                    and self.targets.get('web:' + agent_id, 0) < self.policy.web_calls_per_agent)
+
     def take_web(self, agent_id):
         with self.lock:
-            if self.phase == 'recovery':
+            if not self.can_web(agent_id):
                 return False
             key = 'web:' + agent_id
-            count = self.targets.get(key, 0)
-            if self.web_calls >= self.policy.max_web_calls or count >= self.policy.web_calls_per_agent:
-                return False
             self.web_calls += 1
-            self.targets[key] = count + 1
+            self.targets[key] = self.targets.get(key, 0) + 1
             return True
+
+    def refund_web(self, agent_id):
+        """Release one reservation when the runtime served a cached observation."""
+        with self.lock:
+            key = 'web:' + agent_id
+            if self.targets.get(key, 0) > 0:
+                self.targets[key] -= 1
+                self.web_calls -= 1
+
+    def _target_available(self, agent):
+        allowed = self.policy.max_dispatches_per_agent
+        if allowed and agent in self.interrupted:
+            allowed += 1
+        return self.targets.get(agent, 0) < allowed
+
+    def can_delegate(self, targets):
+        """Whether a fresh single assignment could pass the budget gate."""
+        with self.lock:
+            return (self.phase != 'recovery' and self.seconds_left() > 0
+                    and self.remaining() > self.policy.reserve_calls
+                    and self.subtasks < self.policy.max_subtasks
+                    and any(self._target_available(agent) for agent in targets))
 
     def note_interruption(self, agent):
         """At most one extra assignment per interrupted worker, within the same goal."""
@@ -137,10 +161,7 @@ class GoalBudget:
                 key = (agent, ' '.join(task.casefold().split()))
                 if key in self.assignments:
                     return 'This exact assignment was already dispatched; use its saved result instead of repeating it.'
-                allowed = self.policy.max_dispatches_per_agent
-                if allowed and agent in self.interrupted:
-                    allowed += 1
-                if self.targets.get(agent, 0) >= allowed:
+                if not self._target_available(agent):
                     return (f'{agent} has reached the per-goal dispatch limit. Do not delegate again to this agent. '
                             'Inspect the saved changes and implement missing edits yourself if permitted, or report gaps.')
             for agent, task in jobs:

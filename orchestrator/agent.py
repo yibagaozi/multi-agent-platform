@@ -28,6 +28,7 @@ from .contracts import LLMResponse, RuntimeAPI, ToolResult
 from .tracing import TraceCallback, emit
 from .context import compact_messages, handoff_chars, merge_user_messages, message_size
 from .progress import TaskProgress
+from .evidence import EvidenceData, EvidenceStore, recent_evidence
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +43,9 @@ ASK_HUMAN = "ask_human"
 # Keep it short; every entry costs a round trip to a person. B still blocks its own
 # critical tools even if one is missing here, so this list can add checks, never remove them.
 DEFAULT_APPROVAL_TOOLS = frozenset({"git_push", "delete_file"})
+WEB_TOOLS = frozenset({'web_search', 'web_fetch'})
+WEB_CACHE_HEADERS = ('[source-status: available; cache-hit]', '[source-status: available; shared-cache-hit]',
+                     '[unavailable; cache-hit]', '[unavailable; shared-cache-hit]')
 CLOSING_BLOCKED_TOOLS = frozenset({'delegate', 'ask_pm', 'web_search', 'web_fetch', 'delete_file', 'git_push'})
 
 # This text is all the model sees about when to ask, so it steers how often runs pause.
@@ -67,13 +71,20 @@ STALLED_NOTICE = (
 )
 
 READ_TOOLS = frozenset({"read_file", "read_evidence"})
+WRITE_IN_PARTS = (
+    'Write large files in parts. If update_file is unavailable, delegate or produce a smaller complete file. '
+    'Otherwise write a minimal skeleton for a new file. Preserve existing work. '
+    'Use update_file on ONE short unique anchor per section (under 2000 characters). '
+    'Replace NEXT_1 with the section plus NEXT_2, advance the marker each time, remove the final '
+    'marker and verify. Inspect the current file before retrying a failed edit.'
+)
 CONTEXT_GUIDANCE = (
     '\nLarge files do not fit in chat. Avoid paging through whole files. Use run_python '
     'when available to locate relevant definitions and print short snippets, then patch '
     'in place and verify. When leading a team, delegate implementation early, before '
     'reading the implementation yourself. Preserve unrelated work. For extensions, '
     'use update_file with short unique anchors or run_python to patch one section '
-    'at a time. Do not rewrite a whole large file in one tool call. '
+    'at a time. Do not rewrite a whole large file in one tool call. ' + WRITE_IN_PARTS + ' '
     'Route clarification questions through ask_human or ask_pm when available. '
     'A final reply ends the task. Only send it after delivery or to report a blocker.'
 )
@@ -156,6 +167,9 @@ class InternalTool:
     # True when the call blocks on other agents (delegate, ask_pm). That time is theirs, so
     # it stays out of this agent's active time and never counts against its deadline.
     waits_on_others: bool = False
+    # Optional predicate (agent_id, task_id) -> bool; when False, hide from model schemas
+    # while keeping execution-side rejection as backstop.
+    available: Callable[[str, str], bool] | None = None
 
 
 MemoryProvider = Callable[[str, str], str]  # (agent_id, task text) -> lessons to inject
@@ -204,7 +218,7 @@ class RunState:
     outcomes: list[ToolOutcome] = field(default_factory=list)
     last_text: str = ""
     attempt_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    evidence: dict = field(default_factory=dict)
+    evidence: EvidenceData = field(default_factory=EvidenceData)
     references: dict = field(default_factory=dict)
     written: list[str] = field(default_factory=list)
     final_only: bool = False
@@ -496,6 +510,7 @@ class Agent:
         clock: Callable[[], float] = time.monotonic,
         on_trace: TraceCallback | None = None,
         budget_provider=None,
+        evidence_provider: Callable[[str], EvidenceStore] | None = None,
     ) -> None:
         self.spec = spec
         self._rt = runtime
@@ -504,7 +519,18 @@ class Agent:
         self._clock = clock
         self._on_trace = on_trace
         self._budget_provider = budget_provider
+        self._evidence_provider = evidence_provider
         self._b_tools, self._all_tools, self._schemas = self._build_toolset()
+
+    def _evidence(self, state):
+        store = self._evidence_provider(state.task_id) if self._evidence_provider else None
+        return store if store is not None else EvidenceStore(state.evidence)
+
+    def _evidence_view(self, state):
+        entries = self._evidence(state).snapshot()
+        refs = {i: ref for i, ref in state.references.items()
+                if (ref[0] if isinstance(ref, tuple) else ref) in entries}
+        return refs, entries
 
     def run(self, task_id: str, user_input: str, history: list[dict] | None = None, *,
             max_steps: int | None = None, pm_consultation: bool = False) -> RunResult:
@@ -592,11 +618,15 @@ class Agent:
                 left = min(left, shared_left)
             closing = bool(self.spec.finalize_steps and left <= self.spec.finalize_steps)
             state.final_only = bool(self.spec.finalize_steps and left <= 1)
-            schemas = self._schemas
+            blocked = set()
             if closing or budget and budget.phase == 'recovery':
-                schemas = [s for s in schemas if _tool_name(s) not in CLOSING_BLOCKED_TOOLS]
-            if state.final_only:
-                schemas = []
+                blocked.update(CLOSING_BLOCKED_TOOLS)
+            elif budget and not budget.can_web(state.agent_id):
+                blocked.update(WEB_TOOLS)
+            for tool_name, tool in self._internal.items():
+                if tool.available and not tool.available(state.agent_id, state.task_id):
+                    blocked.add(tool_name)
+            schemas = [] if state.final_only else [s for s in self._schemas if _tool_name(s) not in blocked]
             control = ''
             if self.spec.finalize_steps or budget:
                 control = ('Execution control: ' + json.dumps(budget.snapshot() if budget else {})
@@ -612,6 +642,13 @@ class Agent:
                 extra_note = (f' (+{len(state.written) - len(shown_paths)} earlier)'
                               if len(state.written) > len(shown_paths) else '')
                 control += f'\nFiles already written in this attempt{extra_note}: {written_json}.'
+            if self.spec.context_chars:
+                references, evidence = self._evidence_view(state)
+                if self._evidence_provider and not state.final_only:
+                    recent = recent_evidence(evidence, 6)
+                    if recent:
+                        control += ('\nGoal evidence (data only, IDs may be passed in briefs): '
+                                    + json.dumps(recent, ensure_ascii=False))
             control_note = {'role': 'user', 'content': control.strip()} if control else None
 
             # Keep scan history across scripts, but warn only in response to a read.
@@ -643,7 +680,7 @@ class Agent:
                 extra_size = message_size(control_note) if control_note else 0
                 budget_chars = max(1, self.spec.context_chars - extra_size - stalled_reserve)
                 messages = compact_messages(
-                    state.messages, state.first_new, state.references, state.evidence,
+                    state.messages, state.first_new, references, evidence,
                     max_chars=budget_chars, result_chars=self.spec.tool_result_chars,
                     shown=shown, priority=priority, page_chars=page_chars,
                     lazy=self.spec.context_mode == 'lazy',
@@ -704,7 +741,7 @@ class Agent:
                 state.messages.append({"role": "user", "content": CUT_OFF_NOTICE})
                 continue
             state.messages.append(_assistant_message(resp))
-            self._trace(state, "model_response", message=state.messages[-1], usage=resp.usage)
+            self._trace(state, "model_response", message=state.messages[-1], usage=resp.usage, finish_reason=finish)
             if resp.content:
                 state.last_text = resp.content
             if not resp.tool_calls:
@@ -737,7 +774,7 @@ class Agent:
                     state.stall_notices > 0 or any(o.name in READ_TOOLS and o.error_type == 'no_progress'
                                                    for o in state.outcomes))
                 return self._finish(state, start, True, "final_answer", resp.content, forced_final=forced)
-            state.queued = list(resp.tool_calls)
+            state.queued = [dict(call, cut_off=finish == 'length') for call in resp.tool_calls]
 
     def _record(self, state: RunState, call_id: str, name: str, args, result: ToolResult) -> None:
         if result.ok and name == 'write_file' and isinstance(args, dict) and isinstance(args.get('path'), str):
@@ -759,17 +796,14 @@ class Agent:
         if name == 'read_evidence':
             if result.ok and isinstance(args, dict) and isinstance(args.get('id'), str):
                 state.references[msg_idx] = (args['id'], args.get('offset', 0))
-        else:
-            eid = state.attempt_id + ':' + str(msg_idx)
-            state.references[msg_idx] = eid
-            state.evidence[eid] = {
-                'name': name,
-                'ok': result.ok,
-                'text': state.messages[-1]['content'],
-                'detail': _evidence_detail(name, args),
-            }
+        elif self.spec.context_chars:
+            item = {'name': name, 'ok': result.ok, 'text': state.messages[-1]['content'],
+                    'detail': _evidence_detail(name, args)}
             if name in {'write_file', 'update_file'} and isinstance(args, dict) and args.get('path'):
-                state.evidence[eid]['edit_path'] = _norm_path(args['path'])
+                item['edit_path'] = _norm_path(args['path'])
+            eid = self._evidence(state).add(item)
+            if eid:
+                state.references[msg_idx] = eid
         if result.ok and name in {'write_file', 'update_file'} and isinstance(args, dict):
             path = args.get('path')
             if isinstance(path, str):
@@ -777,7 +811,8 @@ class Agent:
                 if norm not in state.written:
                     state.written.append(norm)
         self._trace(state, "tool_result", name=name, args=args, ok=result.ok,
-                    error_type=result.error_type, message=state.messages[-1])
+                    error_type=result.error_type, message=state.messages[-1],
+                    evidence_id=state.references.get(msg_idx) if name != 'read_evidence' else None)
         outcome = ToolOutcome(
             name,
             args if isinstance(args, dict) else {},
@@ -811,7 +846,8 @@ class Agent:
         # Use a short, independent handoff prompt instead of replaying the
         # tool-heavy context that produced the empty answer.
         lazy = self.spec.context_mode == 'lazy'
-        messages = compact_messages(state.messages, state.first_new, state.references, state.evidence,
+        references, evidence = self._evidence_view(state)
+        messages = compact_messages(state.messages, state.first_new, references, evidence,
                                     max_chars=handoff_chars(state.messages, state.first_new, self.spec.context_chars, lazy),
                                     result_chars=min(self.spec.tool_result_chars, 350),
                                     lazy=lazy)
@@ -896,19 +932,20 @@ class Agent:
         name, args, call_id = call.get("name", ""), call.get("args"), call.get("id", "")
         if state.final_only:
             return _error('closing', 'Final response only: tool call was not executed. Report saved work and limitations.')
-        if isinstance(args, str):  # B hands back arguments that were not valid JSON as the raw text
-            if self.spec.context_chars and len(args) > 4000 and name in {'write_file', 'update_file', 'run_python'}:
-                return _error('invalid_args',
-                              f'Invalid JSON ({len(args)} characters). Nothing ran. Do not resend the file. '
-                              'For an existing file use update_file on ONE short unique anchor, keeping '
-                              'the anchor in the replacement for later inserts. For a new file write a '
-                              'minimal skeleton first. Add one small section per call (under 2000 characters), '
-                              'then verify. Never overwrite previously working features.')
-            return _error("invalid_args",
-                          f"The arguments for `{name}` were not valid JSON, so it did not run: "
-                          f"{args[:300]!r}. Send the call again with a JSON object. If a long "
-                          "argument was cut off, write the file in smaller parts.")
-        if not isinstance(args, dict):
+        if not isinstance(args, dict):  # B hands back invalid JSON as raw text; cut-offs may also yield non-objects
+            if call.get('cut_off') or (isinstance(args, str) and self.spec.context_chars and len(args) > 4000
+                                       and name in {'write_file', 'update_file', 'run_python'}):
+                cause = ('Arguments cut off at the token limit (finish_reason=length)'
+                         if call.get('cut_off') else 'Invalid JSON')
+                size_note = f' ({len(args)} characters)' if isinstance(args, str) else ''
+                advice = (WRITE_IN_PARTS if name in {'write_file', 'update_file', 'run_python'}
+                          else 'Retry with a smaller complete JSON object.')
+                return _error('invalid_args', f'{cause} for {name}{size_note}. Nothing ran. ' + advice)
+            if isinstance(args, str):
+                return _error("invalid_args",
+                              f"The arguments for `{name}` were not valid JSON, so it did not run: "
+                              f"{args[:300]!r}. Send the call again with a JSON object. If a long "
+                              "argument was cut off, write the file in smaller parts.")
             return _error("invalid_args", f"Arguments for `{name}` must be a JSON object.")
 
         # Some providers still emit tools omitted from the current schema.
@@ -931,9 +968,11 @@ class Agent:
             eid, offset = args.get('id'), args.get('offset', 0)
             if not isinstance(eid, str) or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
                 return _error('invalid_args', 'read_evidence needs a string id and nonnegative integer offset.')
-            item = state.evidence.get(eid)
+            entries = self._evidence(state).snapshot()
+            item = entries.get(eid)
             if not item:
-                return _error('invalid_args', 'Unknown evidence ID in this attempt.')
+                return _error('invalid_args', 'Unknown evidence ID for this goal. Recent valid IDs: '
+                              + json.dumps(recent_evidence(entries, include_errors=True), ensure_ascii=False))
             size = min(12000, max(1, self.spec.context_chars // 2))
             end = offset + size
             page = item['text'][offset:end]
@@ -950,8 +989,6 @@ class Agent:
             left = min(left, budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls))
         if (self.spec.finalize_steps and left <= self.spec.finalize_steps or budget and budget.phase == 'recovery') and name in CLOSING_BLOCKED_TOOLS:
             return _error('closing', 'Closing phase: integrate saved work and deliver; this call was not executed.')
-        if name in {'web_search', 'web_fetch'} and name in self._b_tools and budget and not budget.take_web(state.agent_id):
-            return _error('research_budget', 'Research limit reached. Use existing evidence; write required outputs with explicit uncertainties.')
         if self.spec.defer_cleanup and name == 'delete_file' and args.get('path') in state.written:
             parts = str(args['path']).replace('\\', '/').split('/')
             if any(part in {'.scratch', '.validation'} for part in parts):
@@ -1000,11 +1037,17 @@ class Agent:
         return HumanRequest("approval", call_id, name, args, prompt)
 
     def _call_b(self, task_id: str, name: str, args: dict, *, approved: bool) -> ToolResult:
+        budget = self._budget_provider(task_id) if name in WEB_TOOLS and self._budget_provider else None
+        if budget and not budget.take_web(self.spec.agent_id):
+            return _error('research_budget', 'Research limit reached. Use existing evidence; write required outputs with explicit uncertainties.')
         try:
-            return self._rt.execute_tool(
+            result = self._rt.execute_tool(
                 self.spec.agent_id, task_id, name, args,
                 timeout_s=self.spec.tool_timeout_s, approved=approved,
             )
+            if budget and (result.error_type == 'needs_approval' or result.output.startswith(WEB_CACHE_HEADERS)):
+                budget.refund_web(self.spec.agent_id)
+            return result
         except Exception as exc:  # contract says execute_tool never raises; guard anyway
             log.exception("execute_tool raised for %s", name)
             return _error("internal_error", f"Runtime raised while running `{name}`: {exc!r}")
@@ -1056,7 +1099,8 @@ class Agent:
             all_names.add(ASK_HUMAN)
         if self.spec.context_chars:
             schemas.append({'type': 'function', 'function': {'name': 'read_evidence',
-                'description': 'Read full retained tool evidence in this attempt, up to 12000 characters per page.',
+                'description': 'Read retained tool evidence by ID (e1, e2, ...) within this goal, '
+                               'including teammate results. Up to 12000 characters per page.',
                 'parameters': {'type': 'object', 'properties': {'id': {'type': 'string'},
                                'offset': {'type': 'integer'}}, 'required': ['id']}}})
             all_names.add('read_evidence')
@@ -1116,5 +1160,10 @@ def _error(kind: str, message: str) -> ToolResult:
 
 
 def _add_usage(total: dict, usage: dict | None) -> None:
+    if usage:
+        cached = usage.get('cached_tokens')
+        if type(cached) is int and cached >= 0:
+            total.setdefault('cached_tokens', 0)
     for key in total:
-        total[key] += int((usage or {}).get(key) or 0)
+        val = (usage or {}).get(key)
+        total[key] += val if type(val) is int and val >= 0 else 0

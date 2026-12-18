@@ -3,6 +3,8 @@ import copy
 import hashlib
 import json
 
+from .evidence import recent_evidence
+
 
 def message_size(message):
     return len(json.dumps(message, ensure_ascii=False))
@@ -275,9 +277,7 @@ def _select_turns(result, first_new, evidence, max_chars, important=(), facts=No
             essential.update(block)
     selected = {i: result[i] for i in essential if i < len(result)}
     used = sum(map(message_size, selected.values()))
-    recent = [{'id': eid, 'tool': item['name'],
-               **({'detail': item['detail']} if item.get('detail') else {})}
-              for eid, item in evidence.items() if item['ok'] and item['name'] != 'read_evidence'][-12:]
+    recent = recent_evidence(evidence)
     # The current batch must survive even when the brief alone exceeds the allowance.
     if blocks and blocks[-1][0] >= first_new:
         for i in blocks.pop():

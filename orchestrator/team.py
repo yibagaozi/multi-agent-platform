@@ -58,6 +58,7 @@ from .contracts import RuntimeAPI, ToolResult
 from .roles import DEFAULT_TEAM, Role
 from .tracing import TraceCallback, emit
 from .budget import GoalBudget, GoalPolicy
+from .evidence import EvidenceStore
 from .delivery import workspace_digest, inventory, primary_files, handoff as delivery_handoff
 from .progress import TaskProgress
 from .continuation import is_continue
@@ -119,6 +120,7 @@ class Member:
     agent: Agent
     delegates_to: frozenset[str]  # agent ids this member may hand work to
     history: list[dict] = field(default_factory=list)  # this agent's own conversation, all tasks
+    history_goal: str | None = None  # tool exchanges belong only to this root
 
 
 @dataclass
@@ -197,14 +199,15 @@ class Team:
         for agent_id, role in roster:
             runtime.create_sandbox(agent_id)
             targets = [(a, r) for a, r in roster if r.name in role.delegates_to and a != agent_id]
-            tools = ([InternalTool(_delegate_schema(targets), self._delegate, waits_on_others=True)]
+            tools = ([InternalTool(_delegate_schema(targets), self._delegate, waits_on_others=True,
+                                   available=self._can_delegate)]
                      if targets else [])
             if agent_id != lead:
                 tools.append(InternalTool(ASK_PM_SCHEMA, self._ask_pm, waits_on_others=True))
             settings = {"tools": list(role.tools), "allow_ask_human": role.can_ask_human, **(spec_overrides or {})}
             agent = Agent(AgentSpec(agent_id, role.prompt, **settings), runtime,
                           internal_tools=tools, memory=memory, on_trace=on_trace,
-                          budget_provider=self._budget)
+                          budget_provider=self._budget, evidence_provider=self._evidence)
             self.members[agent_id] = Member(agent_id, role, agent, frozenset(a for a, _ in targets))
 
     # --- what humans and the evaluator call -----------------------------------------------
@@ -285,6 +288,7 @@ class Team:
                                    "start a new session only between tasks")
             for member in self.members.values():
                 member.history = []
+                member.history_goal = None
             self.group = []
             self._texts.clear()
             self._children.clear()
@@ -313,7 +317,7 @@ class Team:
                 if continuation is None:
                     self._goal_records[task_id] = {'agent_id': agent_id, 'text': text,
                         'start': start, 'segments': [], 'checks': [], 'result': None,
-                        'participants': {agent_id}}
+                        'participants': {agent_id}, 'evidence': EvidenceStore()}
                 goal_data = self._goal_records[task_id]
                 start = goal_data['start']
         elif task_id.split('.')[0] in self._goal_records:
@@ -386,7 +390,7 @@ class Team:
                 res = dataclasses.replace(res, steps=sum(s.steps for s in segments),
                     duration_ms=sum(s.duration_ms for s in segments),
                     usage={key: sum(s.usage.get(key, 0) for s in segments)
-                           for key in ('prompt_tokens', 'completion_tokens')},
+                           for key in dict.fromkeys(k for s in segments for k in s.usage)},
                     new_messages=[m for s in segments for m in s.new_messages], tool_checks=checks,
                     attempts=[{'stop_reason': s.stop_reason, 'ok': s.ok, 'steps': s.steps,
                                'active_ms': s.duration_ms, 'output': s.output,
@@ -470,13 +474,11 @@ class Team:
                 if fp == 'read:no_progress':
                     notes += (
                         'Blocked pattern: repeated reading of already-seen files or evidence pages made no progress. '
-                        'All old evidence IDs from the previous attempt are invalid — do not reuse old evidence IDs. '
                         'Prioritize integrating saved files, running one focused validation, and delivering.\n'
                     )
                 elif fp == 'write:no_progress':
                     notes += (
                         'Blocked pattern: repeated full-file overwrites of the same path made no progress. '
-                        'All old evidence IDs from the previous attempt are invalid — do not reuse old evidence IDs. '
                         'Preserve completed files, use targeted update_file only for missing pieces, verify once, and deliver.\n'
                     )
             notes += f'Previous handoff: {previous.output[:400]}\n'
@@ -490,6 +492,25 @@ class Team:
                   'validation, submit/publish internally, then give a short final handoff. Do not delegate, '
                   'browse, delete, or push remotely. Do not invent verification or requirements. If unable '
                   'to finish, state exact limitations and actual saved paths.')
+
+    def _evidence(self, task_id):
+        with self._lock:
+            record = self._goal_records.get(task_id.split('.')[0])
+            return record['evidence'] if record else None
+
+    def _can_delegate(self, agent_id: str, task_id: str) -> bool:
+        """Whether at least one delegation target could pass depth, cycle and budget checks."""
+        if agent_id == self.lead and "." in task_id:
+            return False
+        if task_id.count(".") >= self.max_depth:
+            return False
+        with self._lock:
+            allowed = self.members[agent_id].delegates_to
+            targets = [t for t in allowed if not _reaches(self._waits, t, agent_id)]
+            budget = self._budget(task_id)
+        if not targets:
+            return False
+        return budget.can_delegate(targets) if budget else True
 
     def _budget(self, task_id):
         return self._budgets.get(task_id.split('.')[0])
@@ -525,16 +546,23 @@ class Team:
         the conclusion back.
         """
         try:
+            root = task_id.split('.')[0]
             with self._lock:
-                scope = self._goal_scopes.get(task_id.split('.')[0])
+                scope = self._goal_scopes.get(root)
                 answers = [text for owner, text in self._human_answers
                            if owner is None or scope is not None and owner == scope]
+                history = list(member.history) if fork is None else fork
+                history_goal = member.history_goal
             if answers:
                 prompt += '\n\nConfirmed human requirements in this scenario:\n' + '\n'.join(answers)
             settings = {'max_steps': max_steps} if max_steps is not None else {}
             if pm_consultation:
                 settings['pm_consultation'] = True
-            res = member.agent.run(task_id, prompt, history=member.history if fork is None else fork, **settings)
+            if fork is None and member.agent.spec.context_chars and history_goal != root:
+                # Keep conversation and handoffs across related goals, but never inject
+                # another goal's tool observations or read_evidence calls into this one.
+                history = [m for m in history if m['role'] != 'tool' and not m.get('tool_calls')]
+            res = member.agent.run(task_id, prompt, history=history, **settings)
             while res.waiting_for_human:
                 reply = self._ask(member.agent_id, res.suspension.request, task_id=task_id)
                 res = member.agent.resume(res.suspension, **reply)
@@ -546,7 +574,8 @@ class Team:
             with self._lock:
                 added = (_trim_stuck_loop(res.new_messages, res.error_fingerprint)
                          if res.stop_reason == 'stuck' else res.new_messages)
-                member.history = _recent(member.history + added, self.history_limit)
+                member.history = _recent(history + added, self.history_limit)
+                member.history_goal = root
         return res
 
     def _ask(self, agent_id: str, request: HumanRequest, *, task_id: str | None = None) -> dict:

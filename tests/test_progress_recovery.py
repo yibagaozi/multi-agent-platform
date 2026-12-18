@@ -597,8 +597,8 @@ def test_read_evidence_no_recursive_ids_and_index_filters_errors():
             assert any(item['id'] == seen_state['root_id'] and 'ai detector' in item.get('detail', '')
                        for item in idx_json)
             # Trying to read a derived message-index ID from the first read_evidence must fail as unknown
-            attempt, root_idx = seen_state['root_id'].split(':')
-            derived_id = f'{attempt}:{int(root_idx) + 3}'
+            assert seen_state['root_id'] == 'e1'
+            derived_id = 'e3'
             return call('read_evidence', {'id': derived_id, 'offset': 0})
         assert 'Unknown evidence ID' in messages[-1]['content']
         return say('done')
@@ -735,13 +735,13 @@ def test_goal_recovers_from_read_stuck_without_checkpoint_and_trims_loop_history
     submits = [args.get('message', '') for name, args, _ in rt.tool_calls if name == 'git_submit']
     assert not any('checkpoint before bounded recovery' in m for m in submits)
 
-    # Recovery prompt carries failure fingerprint, invalid old evidence notice, keeps read_file tool,
+    # Recovery prompt carries failure fingerprint, retained goal evidence, keeps read_file tool,
     # and trailing read loop was trimmed from history while preserving earlier write_file.
     rec_call = rt.chat_calls[-1]
     assert 'read_file' in [s['function']['name'] for s in rec_call['tools']]
     rec_prompt = rec_call['messages'][-1]['content']
     assert 'Failure fingerprint: read:no_progress' in rec_prompt
-    assert 'old evidence IDs' in rec_prompt
+    assert 'Goal evidence' in rec_prompt and 'old evidence IDs' not in rec_prompt
     rec_history_tools = [tc['function']['name'] for m in rec_call['messages'][:-1]
                          if m['role'] == 'assistant' for tc in m.get('tool_calls', [])]
     assert 'write_file' in rec_history_tools

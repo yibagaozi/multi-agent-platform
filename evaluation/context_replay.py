@@ -112,9 +112,10 @@ class Attempt:
                 if ok:
                     self.refs[i] = (args['id'], args.get('offset', 0))
             else:
-                eid = f"{event['attempt_id']}:{i}"
-                self.refs[i] = eid
-                self.evidence[eid] = dict(name=name, ok=ok, detail=_evidence_detail(name, args))
+                eid = tool.get('evidence_id', f"{event['attempt_id']}:{i}")
+                if eid:
+                    self.refs[i] = eid
+                    self.evidence[eid] = dict(name=name, ok=ok, detail=_evidence_detail(name, args))
             if ok and name in WORKSPACE_MUTATORS:
                 self.reads.clear()
             if ok and read_key(tool):
@@ -127,7 +128,8 @@ class Attempt:
                 self.notes[message['tool_call_id']] += message['content'].count(WARNING)
             if name in ('write_file', 'update_file'):
                 path = _norm_path(args['path']) if isinstance(args, dict) and args.get('path') else None
-                self.evidence[eid]['edit_path'] = path
+                if eid:
+                    self.evidence[eid]['edit_path'] = path
                 if ok and path:
                     self.failed_edits = {j: p for j, p in self.failed_edits.items() if p != path}
                 elif not ok:

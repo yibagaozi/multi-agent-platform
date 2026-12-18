@@ -3,15 +3,20 @@
 from collections import Counter
 
 
+def add_tokens(total, usage):
+    """Cached prompt tokens are a subset, reported only by some providers."""
+    for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+        if key != "cached_tokens" or usage.get(key) is not None:
+            total[key] = total.get(key, 0) + (usage.get(key) or 0)
+
+
 def token_totals(events: list[dict]) -> dict:
     totals = {}
     for event in events:
         if event.get("kind") != "llm":
             continue
         stage = event.get("stage", "execution")
-        usage = totals.setdefault(stage, {"prompt_tokens": 0, "completion_tokens": 0})
-        for key in usage:
-            usage[key] += (event.get("tokens") or {}).get(key, 0)
+        add_tokens(totals.setdefault(stage, {}), event.get("tokens") or {})
     return totals
 
 
