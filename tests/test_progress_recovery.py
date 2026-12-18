@@ -2,7 +2,7 @@ import json
 import pytest
 
 from orchestrator import Agent, AgentSpec, Team
-from orchestrator.agent import _is_intent_only, _needs_human_redirect, repeated_reads
+from orchestrator.agent import _needs_human_redirect, repeated_reads
 from orchestrator.budget import GoalBudget, GoalPolicy
 from orchestrator.context import message_size
 from orchestrator.contracts import LLMResponse
@@ -45,16 +45,6 @@ def test_alternating_read_loop_breaks_and_write_reenables_reads():
     assert 'write_file' in tools[5]
     assert 'repeated page scan' in rt.chat_calls[5]['messages'][-1]['content']
     assert 'repeated page scan' not in rt.chat_calls[6]['messages'][-1]['content']
-
-
-def test_worker_supplement_uses_only_unreserved_calls():
-    for total, expected in [(2, False), (3, True)]:
-        budget = GoalBudget(GoalPolicy(max_model_calls=total, reserve_calls=1, final_response_calls=1), 'lead')
-        rt = FakeRuntime([say(''), say('partial')])
-        spec = AgentSpec('dev', 'p', max_steps=1, finalize_steps=1, final_response_retries=1)
-        result = Agent(spec, rt, budget_provider=lambda _: budget).run('g.1', 'inspect')
-        assert result.supplementary_final == expected
-        assert budget.remaining() == 1 and budget.final_calls == 0
 
 
 def test_interruption_allows_only_one_distinct_retry():
@@ -137,14 +127,6 @@ def test_owner_needs_room_for_question_and_answer():
         assert len(rt.chat_calls) == 1
 
 
-def test_budget_last_empty_reply_without_closing_uses_supplement():
-    budget = GoalBudget(GoalPolicy(max_model_calls=1, reserve_calls=0, final_response_calls=1), 'lead')
-    rt = FakeRuntime([say(''), say('recovered')])
-    agent = Agent(AgentSpec('lead', 'p', final_response_retries=1), rt, budget_provider=lambda _: budget)
-    assert agent.run('g', 'deliver').supplementary_final
-    assert budget.final_calls == 1
-
-
 def test_batch_reads_share_space_and_history_does_not_replay_huge_outputs():
     for size in (2000, 3500):
         batch = call('read_file', {'path': 'a'}, 'a')
@@ -180,33 +162,6 @@ def test_rejected_continuation_has_no_chat_or_trace_side_effects():
     with pytest.raises(ValueError, match='没有剩余'):
         team.group_message('继续')
     assert (team.group, traces) == before
-
-
-def test_worker_supplement_allows_a_distinct_repair_within_shared_budget():
-    rt = FakeRuntime([], tools=ALL_TOOLS, scripts={
-        'pm': [call('delegate', {'agent': 'dev-1', 'task': task}) for task in ('edit', 'repair', 'again')]
-              + [say('done')],
-        'dev-1': [say(''), say('partial'), say('fixed')],
-    })
-    team = Team(rt, goal_policy=GoalPolicy(max_model_calls=10, reserve_calls=1, max_dispatches_per_agent=1),
-                spec_overrides={'final_response_retries': 1})
-    team.members['dev-1'].agent.spec.max_steps = 1
-    result = team.assign('edit')
-    assert result.ok and len(rt.chat_calls) == 7
-    replies = [m['content'] for m in result.new_messages if m['role'] == 'tool']
-    assert 'supplementary summary' in replies[0]
-    assert 'fixed' in replies[1] and 'dispatch limit' in replies[2]
-
-
-def test_recovery_supplement_does_not_skip_remaining_integration():
-    rt = FakeRuntime([call('read_file', {'path': 'a'}), call('read_file', {'path': 'b'}),
-                      say(''), say('partial'), say('integrated')], tools=ALL_TOOLS)
-    team = Team(rt, goal_policy=GoalPolicy(max_model_calls=1, reserve_calls=0, recovery_rounds=2,
-                                          recovery_calls=2, final_response_calls=1),
-                spec_overrides={'final_response_retries': 1})
-    result = team.assign('integrate')
-    assert result.ok and len(result.attempts) == 3
-    assert result.attempts[1]['supplementary_final'] and result.output.startswith('integrated')
 
 
 def test_script_inspection_can_still_require_clarification():
@@ -330,14 +285,6 @@ def test_script_turns_do_not_keep_injecting_scan_notices():
     assert [c['messages'][-1]['role'] for c in rt.chat_calls[5:]] == ['user', 'tool', 'tool']
 
 
-def test_forced_final_at_local_step_cap_without_shared_budget():
-    seed = [call('read_file', {'path': p}) for p in 'ababa']
-    rt = FakeRuntime(seed + [call('run_python'), say('Checked the files')], tools=('read_file', 'run_python'))
-    spec = AgentSpec('a', 'p', context_chars=16000, max_steps=7, finalize_steps=1)
-    result = Agent(spec, rt).run('g', 'review')
-    assert result.ok and result.forced_final and rt.chat_calls[-1]['tools'] is None
-
-
 def test_scan_cap_accumulates_across_new_pages_and_ask_human():
     # Three pairs of repeats separated by fresh pages, never three consecutive repeats.
     reads = [call('read_file', {'path': p}) for p in 'ababcabdab']
@@ -371,74 +318,6 @@ def test_identical_reads_after_scripts_do_not_erase_stalled_turns():
     result = Agent(AgentSpec('a', 'p', context_chars=16000), rt).run('g', 'review')
     assert result.stop_reason == 'stuck' and result.error_fingerprint == 'read:no_progress'
     assert sum(n == 'read_file' for n, _, _ in rt.tool_calls) == 7
-
-
-PLAN = 'OK, I have the full picture from the evidence. Let me read the key missing parts via the evidence IDs.'
-
-
-@pytest.mark.parametrize('text', [
-    PLAN, 'Let me start by revising the article draft to fix the unverified claim.',
-    "The script has different weights. Let me fix the script to use the proposal's actual weights.\n\n",
-    "Next, I'll inspect the file.", 'Let me check if the tests pass.', 'Now I will run the tests.',
-    '我先检查文件。', '接下来我会修改脚本。',
-    '已定位问题。让我先运行测试。', 'I’ll start by writing the file.',
-    '**Let me read the source.**', '> Let me check the files.', '- 我接下来会修改代码。',
-    '* 我会先运行测试。', 'Status update.\n> **I will edit the file.**', 'Let me check:', '**我接下来会查看文件。**',
-])
-def test_action_intent_tail(text):
-    assert _is_intent_only(text)
-
-
-@pytest.mark.parametrize('text', [
-    "Let me know if you'd like any of these addressed.", "I'll notify the team.", "I'll check again tomorrow.",
-    "I'm happy to fix more issues.", "I'll run another test if you want.", 'Let me look. Everything passed.',
-    'Files:', '我先检查了文件。测试通过。', 'Done. Anything else?',
-    "I'll merge your branch once dev-2 finishes.", "I'll test your code after the reporter finishes.",
-    "I'll update the doc once you confirm.", 'I will write a follow-up note once data arrives.',
-    "I'll write it when the data arrives.", "I'll check later.", "I'll verify in a follow-up.",
-    '我会先检查，等你确认后再修改。', '我先查看，待数据到齐后再决定。',
-    'I have finished. Let me check: all 5 requirements met.', 'Let me verify：all tests passed.',
-])
-def test_normal_handoff_does_not_trigger_intent_retry(text):
-    rt = FakeRuntime([say(text)])
-    result = Agent(AgentSpec('a', 'p'), rt).run('g', 'report')
-    assert result.ok and result.output == text and result.steps == 1
-
-
-def test_one_intent_nudge_then_delivery_or_failure_with_raw_reply():
-    rt = FakeRuntime([say(PLAN), call('write_file', {'path': 'a'}), say('Saved a')])
-    result = Agent(AgentSpec('a', 'p'), rt).run('g', 'write')
-    assert result.ok and result.steps == 3
-    assert 'Execute the next action' in rt.chat_calls[1]['messages'][-1]['content']
-
-    rt = FakeRuntime([say(PLAN), say('Let me fix the script.')])
-    result = Agent(AgentSpec('a', 'p', final_response_retries=1), rt).run('g', 'write')
-    assert not result.ok and result.stop_reason == 'empty_final' and result.steps == 2
-    assert 'plan' in result.output and result.new_messages[-1]['content'] == 'Let me fix the script.'
-
-
-@pytest.mark.parametrize('finalize_steps', [0, 1])
-@pytest.mark.parametrize('local', [True, False])
-def test_last_call_intent_is_not_a_delivery_or_supplement(finalize_steps, local):
-    budget = GoalBudget(GoalPolicy(max_model_calls=5 if local else 2, reserve_calls=0,
-                                   final_response_calls=1), 'lead')
-    rt = FakeRuntime([say(PLAN), say(PLAN)])
-    spec = AgentSpec('lead', 'p', max_steps=2 if local else 5, finalize_steps=finalize_steps,
-                     final_response_retries=1)
-    result = Agent(spec, rt, budget_provider=lambda _: budget).run('g', 'write')
-    assert not result.ok and result.stop_reason == ('max_steps' if local else 'goal_budget')
-    assert result.steps == 2 and budget.final_calls == 0
-    assert 'Report the actual delivery' in rt.chat_calls[1]['messages'][-1]['content']
-    assert 'Execution control: {' in rt.chat_calls[1]['messages'][-1]['content']
-    assert (rt.chat_calls[1]['tools'] is None) == bool(finalize_steps)
-
-
-def test_supplementary_intent_cannot_be_a_handoff():
-    rt = FakeRuntime([say(''), say(PLAN)])
-    spec = AgentSpec('a', 'p', max_steps=1, finalize_steps=1, final_response_retries=1)
-    result = Agent(spec, rt).run('g', 'deliver')
-    assert not result.ok and result.stop_reason == 'empty_final'
-    assert not result.supplementary_final and not result.forced_final and result.steps == 2
 
 
 @pytest.mark.parametrize('text', [
@@ -957,8 +836,9 @@ def test_classroom_closing_and_scan_notices_merge_without_changing_history():
     settings = apply_profile({'scenarios': [{}]}, 'classroom')['scenarios'][0]['spec_overrides']
     spec = AgentSpec('a', 'p', max_steps=4, max_repeat_successes=1, **settings)
     rt = FakeRuntime([call('read_file', {'path': 'f'}), call('read_file', {'path': './f'}),
-                      call('run_python', {'code': 'print(1)'}), say('done')], tools=ALL_TOOLS,
-                     results={'read_file': ok('content')})
+                      call('run_python', {'code': 'print(1)'}),
+                      call('finish', {'summary': 'done', 'artifacts': [], 'checks': ['run_python'], 'open_issues': []})],
+                     tools=ALL_TOOLS, results={'read_file': ok('content')})
     result = Agent(spec, rt).run('g', 'inspect')
     assert result.ok
     for request in rt.chat_calls:
@@ -966,5 +846,5 @@ def test_classroom_closing_and_scan_notices_merge_without_changing_history():
         assert not any(a['role'] == b['role'] == 'user' for a, b in zip(messages, messages[1:]))
     note = rt.chat_calls[2]['messages'][-1]['content']
     assert 'repeated page scan' in note and 'CLOSING:' in note
-    assert 'FINAL RESPONSE ONLY' in rt.chat_calls[-1]['messages'][-1]['content']
+    assert 'FINAL CALL ONLY:' in rt.chat_calls[-1]['messages'][-1]['content']
     assert 'Execution control:' not in str(result.new_messages)

@@ -25,10 +25,10 @@
       "offline_responses": {
         "lead": [
           {"tool_calls": [{"id": "write-1", "name": "write_file", "args": {"path": "notes.txt", "content": "first task"}}]},
-          {"content": "Created notes.txt."},
+          {"tool_calls": [{"id": "finish-1", "name": "finish", "args": {"summary": "Created notes.txt.", "artifacts": ["notes.txt"], "checks": [], "open_issues": []}}]},
           {"tool_calls": [{"id": "read-2", "name": "read_file", "args": {"path": "notes.txt"}}]},
           {"tool_calls": [{"id": "write-2", "name": "write_file", "args": {"path": "notes.txt", "content": "first task\nsecond task"}}]},
-          {"content": "Updated the existing notes.txt."}
+          {"tool_calls": [{"id": "finish-2", "name": "finish", "args": {"summary": "Updated the existing notes.txt.", "artifacts": ["notes.txt"], "checks": [], "open_issues": []}}]}
         ]
       }
     }

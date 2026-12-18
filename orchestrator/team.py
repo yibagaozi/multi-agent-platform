@@ -71,7 +71,7 @@ ASK_PM = "ask_pm"
 SYNC, MERGE, SUBMIT = "git_sync", "git_merge", "git_submit"
 # Stop reasons a sub-task is run again for, and those whose unfinished work is still saved.
 RETRYABLE = frozenset({"llm_error"})
-OUT_OF_BUDGET = frozenset({"deadline", "max_steps", "goal_budget", "goal_deadline", "empty_final"})
+OUT_OF_BUDGET = frozenset({"deadline", "max_steps", "goal_budget", "goal_deadline", "empty_final", "unverified_finish"})
 RECOVERABLE_STUCK = frozenset({"read:no_progress", "write:no_progress"})
 
 HumanHandler = Callable[[str, HumanRequest], dict]  # (agent_id, request) -> {"approved", "answer"}
@@ -194,6 +194,7 @@ class Team:
         self._waits: dict[str, set[str]] = {}  # wait-for graph: agent -> agents it is waiting on
         self._texts: dict[str, str] = {}  # task id -> the brief it was started with
         self._waiting: dict[str, _Waiting] = {}  # the lead's task id -> its conversation while it delegates
+        self._task_before: dict[str, dict | None] = {}  # active task id -> post-sync workspace digest
 
         self.members: dict[str, Member] = {}
         for agent_id, role in roster:
@@ -207,7 +208,8 @@ class Team:
             settings = {"tools": list(role.tools), "allow_ask_human": role.can_ask_human, **(spec_overrides or {})}
             agent = Agent(AgentSpec(agent_id, role.prompt, **settings), runtime,
                           internal_tools=tools, memory=memory, on_trace=on_trace,
-                          budget_provider=self._budget, evidence_provider=self._evidence)
+                          budget_provider=self._budget, evidence_provider=self._evidence,
+                          verification_provider=self._verification_context)
             self.members[agent_id] = Member(agent_id, role, agent, frozenset(a for a, _ in targets))
 
     # --- what humans and the evaluator call -----------------------------------------------
@@ -296,6 +298,7 @@ class Team:
             self._goal_scopes.clear()
             self._budgets.clear()
             self._goal_records.clear()
+            self._task_before.clear()
 
     # --- running tasks --------------------------------------------------------------------
 
@@ -317,7 +320,8 @@ class Team:
                 if continuation is None:
                     self._goal_records[task_id] = {'agent_id': agent_id, 'text': text,
                         'start': start, 'segments': [], 'checks': [], 'result': None,
-                        'participants': {agent_id}, 'evidence': EvidenceStore()}
+                        'participants': {agent_id}, 'evidence': EvidenceStore(),
+                        'delegated_branches': set(), 'merged_branches': set()}
                 goal_data = self._goal_records[task_id]
                 start = goal_data['start']
         elif task_id.split('.')[0] in self._goal_records:
@@ -332,8 +336,7 @@ class Team:
                             0, 0, {"prompt_tokens": 0, "completion_tokens": 0}, progress=TaskProgress())
             if kind == 'goal':
                 if continuation is not None:
-                    res = dataclasses.replace(goal_data['result'], stop_reason='queue_timeout', output=res.output,
-                                              forced_final=False)
+                    res = dataclasses.replace(goal_data['result'], stop_reason='queue_timeout', output=res.output)
                 budget = self._budget(task_id)
                 if budget:
                     delivery, summary = delivery_handoff(task_id, res, inventory(self._rt, goal_data['participants'], agent_id))
@@ -355,12 +358,15 @@ class Team:
                       text + self._sync(agent_id, task_id, base))
             # Compare this actor's visible files after sync, across all retries
             # and recoveries. Never count the delegator's incoming changes.
+            need_digest = bool(budget or member.agent.spec.completion == 'finish')
             if continuation is None:
-                before = workspace_digest(self._rt, agent_id) if budget else None
+                before = workspace_digest(self._rt, agent_id) if need_digest else None
                 if kind == 'goal':
                     goal_data['before'] = before
             else:
                 before = goal_data.get('before')
+            with self._lock:
+                self._task_before[task_id] = before
             attempt_facts = []
             for _ in range(attempts):
                 res = self._attempt(member, task_id, prompt,
@@ -394,7 +400,7 @@ class Team:
                     new_messages=[m for s in segments for m in s.new_messages], tool_checks=checks,
                     attempts=[{'stop_reason': s.stop_reason, 'ok': s.ok, 'steps': s.steps,
                                'active_ms': s.duration_ms, 'output': s.output,
-                               'supplementary_final': s.supplementary_final, 'forced_final': s.forced_final}
+                               **({'verification': s.verification} if s.verification is not None else {})}
                               for s in segments])
                 if budget:
                     observed = inventory(self._rt, goal_data['participants'], agent_id)
@@ -407,7 +413,7 @@ class Team:
             # Still claimed, so no other task is writing to this workspace while it is saved.
             saved = self._save(agent_id, task_id, subject or text) if _keeps_work(res) else None
             progress = TaskProgress.combine(attempt_facts)
-            if budget and before is not None:
+            if need_digest and before is not None:
                 progress.compare_workspace(before, workspace_digest(self._rt, agent_id))
             progress.branch_saved = saved is not None and saved.ok
             if saved is not None and not saved.ok:
@@ -417,9 +423,17 @@ class Team:
                 with self._lock:
                     goal_data['result'] = res
             if kind == "subtask":
+                root = task_id.split('.')[0]
+                if root in self._goal_records:
+                    with self._lock:
+                        record = self._goal_records.get(root)
+                        if record is not None:
+                            if progress.branch_saved:
+                                record['delegated_branches'].add(agent_id)
+                            record['merged_branches'].update(progress.merged_branches)
                 handoff = self._hand_off(agent_id, res, saved)
-                if budget and (res.supplementary_final or _loop_stuck(res)
-                               or res.stop_reason in {'empty_final', 'max_steps', 'deadline'}):
+                if budget and (_loop_stuck(res)
+                               or res.stop_reason in {'empty_final', 'max_steps', 'deadline', 'unverified_finish'}):
                     budget.note_interruption(agent_id)
                 if budget and progress.changed_paths == [] and progress.deleted_paths == []:
                     handoff += ('\nNo visible deliverable files changed during this assignment. '
@@ -429,14 +443,14 @@ class Team:
             if kind == 'goal' and budget:
                 budget.freeze()
         finally:
+            with self._lock:
+                self._task_before.pop(task_id, None)
             self._release(agent_id)
         return res
 
     def _can_recover(self, goal_data: dict, res: RunResult) -> bool:
-        if res.supplementary_final:
-            return True
         if res.ok:
-            return res.forced_final and len(goal_data['segments']) == 1
+            return False
         if res.stop_reason in OUT_OF_BUDGET:
             return True
         if not _loop_stuck(res):
@@ -463,11 +477,10 @@ class Team:
         notes = ''
         if previous:
             notes = f'Previous stop: {previous.stop_reason}.\n'
-            if previous.forced_final:
-                notes += (
-                    'The previous attempt hit its step cap while re-reading files. If every requirement is '
-                    'already satisfied and verified, deliver concisely; otherwise write the missing deliverables now.\n'
-                )
+            if previous.stop_reason == 'unverified_finish' and previous.verification:
+                fails = previous.verification.get('hard_fails') or []
+                if fails:
+                    notes += 'Unresolved verification failures: ' + '; '.join(fails) + '.\n'
             if previous.stop_reason == 'stuck':
                 fp = previous.error_fingerprint or 'unknown'
                 notes += f'Failure fingerprint: {fp}.\n'
@@ -497,6 +510,23 @@ class Team:
         with self._lock:
             record = self._goal_records.get(task_id.split('.')[0])
             return record['evidence'] if record else None
+
+    def _verification_context(self, task_id: str) -> dict:
+        root = task_id.split('.')[0]
+        with self._lock:
+            before = self._task_before.get(task_id)
+            record = self._goal_records.get(root)
+            if record is not None and '.' not in task_id:
+                prior = [s.progress for s in record['segments'] if s.progress is not None]
+                merged = set(record['merged_branches'])
+                for seg in record['segments']:
+                    if seg.progress is not None:
+                        merged.update(seg.progress.merged_branches)
+                unmerged = sorted(b for b in record['delegated_branches']
+                                  if b not in merged and b != record['agent_id'])
+            else:
+                prior, unmerged = [], []
+        return {'before_digest': before, 'prior_progress': prior, 'unmerged_branches': unmerged}
 
     def _can_delegate(self, agent_id: str, task_id: str) -> bool:
         """Whether at least one delegation target could pass depth, cycle and budget checks."""
@@ -695,16 +725,13 @@ class Team:
                 waiting = self._waiting.pop(ctx.task_id, None)
 
         # Keep all actors' facts ahead of any long narrative. The unprofiled
-        # API retains its existing delegation text for scripted clients.
-        if budget:
+        # text-mode API retains its existing delegation text for scripted clients.
+        if budget or any(res.verification is not None for _, _, res in results):
             headers = [res.progress.header(target) for target, _, res in results if res.progress is not None]
             if headers:
                 parts.insert(0, "\n".join(headers))
         for target, sub_id, res in results:
-            if res.supplementary_final:
-                parts.append(f"{target} returned only a supplementary summary for {sub_id}. "
-                             f"Verify remaining work before delivery.\n{res.output}")
-            elif res.ok:
+            if res.ok:
                 parts.append(f"{target} finished sub-task {sub_id}:\n{res.output}")
             else:
                 parts.append(f"{target} could not finish sub-task {sub_id} ({res.stop_reason}): {res.output}")

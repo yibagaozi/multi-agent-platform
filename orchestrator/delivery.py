@@ -85,9 +85,12 @@ def primary_files(files, limit=5):
 
 
 def handoff(task_id, result, observed):
+    verification = getattr(result, 'verification', None)
     data = {**observed, 'task_id': task_id, 'source': 'program', 'execution_ok': result.ok,
             'stop_reason': result.stop_reason, 'checks': result.tool_checks,
             'acceptance': 'not_assessed', 'note': 'Files are available observations, not proof of acceptance or of being newly created.'}
+    if verification is not None:
+        data['verification'] = verification
     status = ('执行正常结束；验收另行评定。' if result.ok else
               f'部分交付：{result.stop_reason}，仍有未完成项。')
     lines = ['程序交付摘要', status]
@@ -109,6 +112,15 @@ def handoff(task_id, result, observed):
             lines.append('最近失败：' + failed[-1]['tool'] + ' — ' + ' '.join(failed[-1]['output'].split())[:100])
     if not result.tool_checks:
         lines.append('未记录到代码或测试工具结果。')
+    if verification is not None:
+        vparts = [f"完成校验：{verification.get('status', 'unknown')}"]
+        if verification.get('hard_fails'):
+            vparts.append('未通过项：' + '; '.join(verification['hard_fails'])[:160])
+        if verification.get('warnings'):
+            vparts.append('提示：' + '; '.join(verification['warnings'])[:160])
+        if verification.get('unknowns'):
+            vparts.append('未知项：' + '; '.join(verification['unknowns'])[:120])
+        lines.append('；'.join(vparts))
     if data['errors']:
         lines.append(f"文件清单采集异常：{len(data['errors'])} 项，详见报告。")
     lines.append('完整清单和检查记录见交付文件/报告；文件存在不等于验收通过。')

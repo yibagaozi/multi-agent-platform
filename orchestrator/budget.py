@@ -18,12 +18,11 @@ class GoalPolicy:
     recovery_rounds: int = 0  # raw API opt-in; evaluation profiles enable bounded repair
     recovery_calls: int = 16
     recovery_seconds: float = 120
-    final_response_calls: int = 0
 
     def __post_init__(self):
         for name in ('max_model_calls', 'reserve_calls', 'max_subtasks',
                      'max_dispatches_per_agent', 'max_web_calls', 'web_calls_per_agent',
-                     'recovery_rounds', 'recovery_calls', 'final_response_calls'):
+                     'recovery_rounds', 'recovery_calls'):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(name + ' must be a nonnegative integer')
@@ -35,8 +34,6 @@ class GoalPolicy:
             raise ValueError('recovery_calls must be at least two')
         if isinstance(self.recovery_seconds, bool) or not math.isfinite(self.recovery_seconds) or self.recovery_seconds <= 0:
             raise ValueError('recovery_seconds must be positive')
-        if self.final_response_calls > 1:
-            raise ValueError('At most one independent final-response call is allowed per goal')
 
 
 class GoalBudget:
@@ -47,7 +44,7 @@ class GoalBudget:
         self.targets, self.assignments = {}, {}
         self.interrupted = set()
         self.paused_at, self.paused = None, 0.0
-        self.phase, self.recoveries, self.recovery_used, self.final_calls = 'execution', 0, 0, 0
+        self.phase, self.recoveries, self.recovery_used = 'execution', 0, 0
         self.base_calls, self.recovery_started = 0, 0.0
         self.frozen_at, self.idle = None, 0.0
         self.lock = threading.RLock()
@@ -71,14 +68,6 @@ class GoalBudget:
             self.recoveries += 1
             self.phase, self.recovery_used = 'recovery', 0
             self.recovery_started = self._elapsed()
-            return True
-
-    def take_final_call(self, owner_run):
-        with self.lock:
-            if not owner_run or self.final_calls >= self.policy.final_response_calls:
-                return False
-            self.final_calls += 1
-            self.calls += 1
             return True
 
     def seconds_left(self):
@@ -192,6 +181,5 @@ class GoalBudget:
                     'recovery_rounds_used': self.recoveries,
                     'recovery_rounds_left': self.policy.recovery_rounds - self.recoveries,
                     'recovery_calls_this_round': self.recovery_used,
-                    'final_response_calls_used': self.final_calls,
                     'continuation_wait_seconds': round(self.idle, 2),
-                    'model_call_cap': self.policy.max_model_calls + self.policy.recovery_rounds * self.policy.recovery_calls + self.policy.final_response_calls}
+                    'model_call_cap': self.policy.max_model_calls + self.policy.recovery_rounds * self.policy.recovery_calls}

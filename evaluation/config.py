@@ -90,15 +90,29 @@ def validate_suite(data: dict) -> dict:
             raise ValueError('spec_overrides must be an object')
         if settings.get('context_mode', 'excerpt') not in ('excerpt', 'lazy'):
             raise ValueError('Invalid AgentSpec setting: context_mode')
-        for key in ('max_steps', 'finalize_steps', 'context_chars', 'tool_result_chars', 'final_response_retries'):
+        if settings.get('completion', 'text') not in ('text', 'finish'):
+            raise ValueError('Invalid AgentSpec setting: completion')
+        for key in ('max_steps', 'finalize_steps', 'context_chars', 'tool_result_chars'):
             if key in settings and (isinstance(settings[key], bool) or not isinstance(settings[key], int)
                                     or settings[key] < (1 if key in {'max_steps', 'tool_result_chars'} else 0)):
                 raise ValueError('Invalid AgentSpec setting: ' + key)
+        # Accept and ignore removed legacy supplementary-response retry key for suite compatibility.
+        if 'final_response_retries' in settings:
+            val = settings.pop('final_response_retries')
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError('Invalid AgentSpec setting: final_response_retries')
         if 'goal_policy' in scene:
             from orchestrator.budget import GoalPolicy
             if not isinstance(scene['goal_policy'], dict):
                 raise ValueError('goal_policy must be an object')
-            GoalPolicy(**scene['goal_policy'])
+            # Accept and ignore removed legacy final_response_calls key for suite compatibility.
+            policy_cfg = dict(scene['goal_policy'])
+            if 'final_response_calls' in policy_cfg:
+                val = policy_cfg.pop('final_response_calls')
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    raise ValueError('final_response_calls must be a nonnegative integer')
+                scene['goal_policy'] = policy_cfg
+            GoalPolicy(**policy_cfg)
         if scene.get('network', 'on') not in {'on', 'off'}:
             raise ValueError('network must be on or off')
     return suite

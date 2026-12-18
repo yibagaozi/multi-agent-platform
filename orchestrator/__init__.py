@@ -16,6 +16,7 @@ from .agent import (
     repeated_error,
 )
 from .contracts import LLMResponse, RuntimeAPI, ToolResult, load_runtime
+from .finish import FINISH, VerificationReport
 from .roles import DEFAULT_TEAM, DEV, PM, QA, Role, software_team
 from .progress import TaskProgress
 from .team import ASK_PM, DELEGATE, NO_HUMAN, Team, auto_human
@@ -27,6 +28,7 @@ __all__ = [
     "DEFAULT_TEAM",
     "DELEGATE",
     "DEV",
+    "FINISH",
     "NO_HUMAN",
     "PM",
     "QA",
@@ -45,6 +47,7 @@ __all__ = [
     "ToolContext",
     "ToolOutcome",
     "ToolResult",
+    "VerificationReport",
     "auto_human",
     "error_fingerprint",
     "load_runtime",

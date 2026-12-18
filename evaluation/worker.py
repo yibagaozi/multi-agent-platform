@@ -34,8 +34,8 @@ If you were given a task: do it, check it once with the quickest meaningful test
 Do not re-verify what is already verified. If something is missing, say so in your report.
 
 Everyone: do not change the user's goal, treat length targets as approximate, never invent
-sources or claim checks you did not run, and finish with artifact paths, how to use them,
-what you checked and what is left.
+sources or claim checks you did not run, and call finish(summary, artifacts, checks, open_issues)
+when delivering with actual artifact paths, checks run, and remaining open issues.
 """
 
 

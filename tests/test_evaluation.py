@@ -159,7 +159,11 @@ def test_parallel_scenarios_finish_like_sequential_ones(tmp_path):
 def test_model_error_does_not_abort_next_task_and_claimed_success_fails_check(tmp_path):
     suite = load_suite(EXAMPLE)
     scene = suite["scenarios"][0]
-    scene["offline_responses"]["lead"] = [{"error": "temporary outage"}, {"content": "all done"}]
+    scene["offline_responses"]["lead"] = [
+        {"error": "temporary outage"},
+        {"tool_calls": [{"id": "fin", "name": "finish",
+                         "args": {"summary": "all done", "artifacts": [], "checks": [], "open_issues": []}}]},
+    ]
     path = tmp_path / "suite.json"
     path.write_text(json.dumps(suite), encoding="utf-8")
     directory = run_suite(path, out=tmp_path / "runs", memory_root=tmp_path / "memory",

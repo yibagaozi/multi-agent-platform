@@ -36,6 +36,10 @@ class TaskProgress:
     web_ok: int = 0
     web_failed: int = 0
     web_budget_rejected: int = 0
+    edits_since_check: bool = False
+    had_delegate_or_merge: bool = False
+    merged_branches: list[str] = field(default_factory=list)
+    verification_note: str | None = None
 
     @classmethod
     def from_outcomes(cls, outcomes: Iterable[ToolOutcome]) -> TaskProgress:
@@ -50,10 +54,22 @@ class TaskProgress:
                 self.failed_edits += 1
                 self.last_edit_error = item.output_excerpt[:1000] or item.error_type
             elif isinstance(item.args.get('path'), str):
+                self.edits_since_check = True
                 path = posixpath.normpath(item.args['path'].replace('\\', '/'))
                 if path not in self.successful_writes:
                     self.successful_writes.append(path)
+        elif item.name == 'delete_file' and item.ok:
+            self.edits_since_check = True
+        elif item.name == 'git_merge' and item.ok:
+            self.edits_since_check = True
+            self.had_delegate_or_merge = True
+            branch = item.args.get('branch') if isinstance(item.args, dict) else None
+            if isinstance(branch, str) and branch.strip() and branch.strip() not in self.merged_branches:
+                self.merged_branches.append(branch.strip())
+        elif item.name == 'delegate' and item.ok:
+            self.had_delegate_or_merge = True
         elif item.name in ('run_python', 'run_tests'):
+            self.edits_since_check = False
             self.last_check = item.name
             check = self.checks.setdefault(item.name, Check())
             check.count += 1
@@ -90,6 +106,17 @@ class TaskProgress:
             total.web_ok += facts.web_ok
             total.web_failed += facts.web_failed
             total.web_budget_rejected += facts.web_budget_rejected
+            if facts.edits_since_check:
+                total.edits_since_check = True
+            elif facts.last_check:
+                total.edits_since_check = False
+            if facts.had_delegate_or_merge:
+                total.had_delegate_or_merge = True
+            for branch in facts.merged_branches:
+                if branch not in total.merged_branches:
+                    total.merged_branches.append(branch)
+            if facts.verification_note:
+                total.verification_note = facts.verification_note
         return total
 
     def compare_workspace(self, before, after):
@@ -101,12 +128,13 @@ class TaskProgress:
     def header(self, agent: str) -> str:
         """A single bounded line. A successful script is not a passing test suite."""
         paths = 'unknown' if self.changed_paths is None else ', '.join(self.changed_paths) or 'none'
-        deleted = f' | deleted: {_short(", ".join(self.deleted_paths), 32)}' if self.deleted_paths else ''
-        error = f' (last: {_short(self.last_edit_error, 46)})' if self.last_edit_error else ''
+        deleted = f' | deleted: {_short(", ".join(self.deleted_paths), 24)}' if self.deleted_paths else ''
+        error = f' (last: {_short(self.last_edit_error, 34)})' if self.last_edit_error else ''
         check = 'none'
         if self.last_check:
             status = 'ok' if self.checks[self.last_check].last_ok else 'failed'
             check = f'{self.last_check} {status}'
         saved = {None: 'unknown', True: 'yes', False: 'no'}[self.branch_saved]
-        return (f'[facts] {_short(agent, 26)} | changed: {_short(paths, 46)}{deleted} | '
-                f'failed edits: {self.failed_edits}{error} | last check: {check} | saved to branch: {saved}')
+        ver = f' | {_short(self.verification_note, 64)}' if self.verification_note else ''
+        return (f'[facts] {_short(agent, 22)} | changed: {_short(paths, 36)}{deleted} | '
+                f'failed edits: {self.failed_edits}{error} | last check: {check} | saved to branch: {saved}{ver}')

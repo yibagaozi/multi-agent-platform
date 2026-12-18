@@ -316,7 +316,9 @@ def test_worker_profile_enforces_no_search_and_resets_goal_budget(tmp_path):
     from evaluation.worker import run_scenario
     from evaluation.config import validate_suite
     from types import SimpleNamespace
-    rt = FakeRuntime([call('web_search', {'query': 'should not run'}), say('first'), say('second')],
+    rt = FakeRuntime([call('web_search', {'query': 'should not run'}),
+                      call('finish', {'summary': 'first', 'artifacts': [], 'checks': [], 'open_issues': []}),
+                      call('finish', {'summary': 'second', 'artifacts': [], 'checks': [], 'open_issues': []})],
                      tools=ALL_TOOLS, root=tmp_path / 'sandboxes')
     rt.subscribe = lambda callback: None
     rt.config = SimpleNamespace(SANDBOX_ROOT=tmp_path / 'sandboxes', SANDBOX_MODE='local', LLM_MODEL='fake',

@@ -59,49 +59,35 @@ def test_one_user_message_automatically_finishes_existing_files_under_one_goal(t
     assert traces[-2]['event'] != 'task_start'
 
 
-@pytest.mark.parametrize('content', ['', '  \n'])
-def test_empty_last_response_gets_one_extra_tool_free_answer_after_budget_is_empty(content):
-    response = empty()
-    response.content = content
-    rt = FakeRuntime([response, say('Saved result; validation remains pending')])
-    shared = GoalBudget(budget(max_model_calls=1, recovery_rounds=0, final_response_calls=1), 'lead')
-    spec = AgentSpec('lead', 'p', max_steps=1, finalize_steps=1, final_response_retries=1)
-    result = Agent(spec, rt, budget_provider=lambda _: shared).run('goal', 'deliver')
-    assert result.ok and result.steps == 2
-    assert all(c['tools'] is None for c in rt.chat_calls)
-    assert shared.snapshot()['base_model_calls'] == 1
-    assert shared.snapshot()['final_response_calls_used'] == 1
-    assert shared.snapshot()['model_calls_used'] == 2
-
-
-def test_two_empty_final_responses_generate_real_file_handoff_without_false_success(tmp_path):
-    rt = FileRuntime([empty(), empty()], tmp_path / 'work')
-    team = Team(rt, goal_policy=budget(max_model_calls=1, recovery_rounds=0, final_response_calls=1),
-                spec_overrides={'max_steps': 1, 'finalize_steps': 1, 'final_response_retries': 1})
+def test_empty_final_only_response_generates_real_file_handoff_without_extra_call(tmp_path):
+    rt = FileRuntime([empty()], tmp_path / 'work')
+    team = Team(rt, goal_policy=budget(max_model_calls=1, recovery_rounds=0),
+                spec_overrides={'max_steps': 1, 'finalize_steps': 1, 'completion': 'finish'})
     (rt.create_sandbox('pm').workspace_dir / 'actual.md').write_text('real artifact')
     result = team.assign('Deliver artifact')
-    assert not result.ok and result.stop_reason == 'empty_final'
-    assert len(rt.chat_calls) == 2
+    assert not result.ok and result.stop_reason == 'max_steps'
+    assert len(rt.chat_calls) == 1
     assert 'actual.md' in result.output and '未记录到代码或测试工具结果' in result.output
     assert result.delivery['files'][0]['path'] == 'actual.md'
     assert result.delivery['source'] == 'program' and result.delivery['acceptance'] == 'not_assessed'
 
 
-def test_supplementary_summary_does_not_skip_actual_automatic_integration(tmp_path):
-    rt = FileRuntime([empty(), say('Existing files still need integration.'),
-                      call('write_file', {'path': 'report.md', 'content': 'integrated'}), say('Delivered')], tmp_path / 'work')
-    team = Team(rt, goal_policy=budget(max_model_calls=1, final_response_calls=1),
-                spec_overrides={'max_steps': 1, 'finalize_steps': 1, 'final_response_retries': 1})
+def test_empty_final_only_triggers_automatic_recovery_integration(tmp_path):
+    rt = FileRuntime([empty(),
+                      call('write_file', {'path': 'report.md', 'content': 'integrated'}),
+                      call('finish', {'summary': 'Delivered', 'artifacts': ['report.md'], 'checks': [], 'open_issues': []})],
+                     tmp_path / 'work')
+    team = Team(rt, goal_policy=budget(max_model_calls=1),
+                spec_overrides={'max_steps': 1, 'finalize_steps': 1, 'completion': 'finish'})
     result = team.assign('Deliver report.md')
-    assert result.ok and len(rt.chat_calls) == 4 and len(result.attempts) == 2
+    assert result.ok and len(rt.chat_calls) == 3 and len(result.attempts) == 2
     assert (tmp_path / 'work/pm/workspace/report.md').read_text() == 'integrated'
-    assert result.attempts[0]['supplementary_final']
 
 
-def test_extra_final_answer_cannot_execute_a_hallucinated_tool(tmp_path):
-    rt = FileRuntime([empty(), call('write_file', {'path': 'forbidden.txt', 'content': 'no'})], tmp_path / 'work')
-    team = Team(rt, goal_policy=budget(max_model_calls=1, recovery_rounds=0, final_response_calls=1),
-                spec_overrides={'max_steps': 1, 'finalize_steps': 1, 'final_response_retries': 1})
+def test_final_only_finish_mode_cannot_execute_hallucinated_tool(tmp_path):
+    rt = FileRuntime([call('write_file', {'path': 'forbidden.txt', 'content': 'no'})], tmp_path / 'work')
+    team = Team(rt, goal_policy=budget(max_model_calls=1, recovery_rounds=0),
+                spec_overrides={'max_steps': 1, 'finalize_steps': 1, 'completion': 'finish'})
     result = team.assign('Deliver')
     assert not result.ok
     assert not any(name == 'write_file' for name, _, _ in rt.tool_calls)
@@ -215,7 +201,7 @@ def test_profile_defaults_increase_single_message_allowance_but_respect_explicit
     assert scene['goal_policy']['max_model_calls'] == 160
     assert scene['spec_overrides']['max_steps'] == 60
     assert scene['goal_policy']['recovery_rounds'] == 2 and scene['goal_policy']['recovery_calls'] == 20
-    assert scene['spec_overrides']['final_response_retries'] == 1
+    assert scene['spec_overrides']['completion'] == 'finish'
     suite['scenarios'][0]['goal_policy'] = {'max_model_calls': 12, 'reserve_calls': 0, 'recovery_rounds': 0}
     assert apply_profile(suite, 'classroom')['scenarios'][0]['goal_policy']['max_model_calls'] == 12
 

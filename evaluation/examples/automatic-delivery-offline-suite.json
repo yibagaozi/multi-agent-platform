@@ -17,7 +17,7 @@
       {"tool_calls": [{"id": "read-data", "name": "read_file", "args": {"path": "inputs/observations.csv"}}]},
       {"tool_calls": [{"id": "write-calculation", "name": "write_file", "args": {"path": "calculate.py", "content": "import csv\nfrom pathlib import Path\nwith open('inputs/observations.csv', newline='') as f:\n    total = sum(int(row['value']) for row in csv.DictReader(f))\nassert total == 7\nPath('analysis.md').write_text(f'Total: {total}\\nSource: supplied observations.csv\\n', encoding='utf-8')\nPath('report.html').write_text(f'<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>CSV summary</title><h1>Total: {total}</h1><p>Source: supplied observations.csv</p></html>', encoding='utf-8')\nprint('Verified total:', total)\n"}}]},
       {"tool_calls": [{"id": "run-calculation", "name": "run_python", "args": {"path": "calculate.py"}}]},
-      {"content": "Delivered analysis.md and report.html from the supplied CSV. calculate.py ran and asserted the total; original input retained."}
+      {"tool_calls": [{"id": "finish-1", "name": "finish", "args": {"summary": "Delivered analysis.md and report.html from the supplied CSV. calculate.py ran and asserted the total; original input retained.", "artifacts": ["analysis.md", "report.html"], "checks": ["run_python calculate.py"], "open_issues": []}}]}
     ]}
   }]
 }

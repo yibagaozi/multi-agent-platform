@@ -26,7 +26,9 @@ from typing import Callable, Literal
 
 from .contracts import LLMResponse, RuntimeAPI, ToolResult
 from .tracing import TraceCallback, emit
-from .context import compact_messages, handoff_chars, merge_user_messages, message_size
+from .context import compact_messages, merge_user_messages, message_size
+from .delivery import handoff as delivery_handoff, inventory as delivery_inventory, workspace_digest
+from .finish import FINISH, FINISH_SCHEMA, format_rejection, parse_finish_args, verify_finish
 from .progress import TaskProgress
 from .evidence import EvidenceData, EvidenceStore, recent_evidence
 
@@ -34,7 +36,7 @@ log = logging.getLogger(__name__)
 
 StopReason = Literal[
     "final_answer", "waiting_human", "max_steps", "deadline", "llm_error", "stuck", "crash", "queue_timeout",
-    "goal_budget", "goal_deadline", "empty_final"
+    "goal_budget", "goal_deadline", "empty_final", "unverified_finish"
 ]
 
 ASK_HUMAN = "ask_human"
@@ -133,18 +135,18 @@ class AgentSpec:
     context_chars: int = 0
     tool_result_chars: int = 1600
     defer_cleanup: bool = False
-    final_response_retries: int = 0
     context_mode: Literal['excerpt', 'lazy'] = 'excerpt'
+    completion: Literal['text', 'finish'] = 'text'
 
     def __post_init__(self):
         if self.context_mode not in ('excerpt', 'lazy'):
             raise ValueError('Invalid execution control: context_mode')
-        for name in ('finalize_steps', 'context_chars', 'tool_result_chars', 'final_response_retries'):
+        if self.completion not in ('text', 'finish'):
+            raise ValueError('Invalid execution control: completion')
+        for name in ('finalize_steps', 'context_chars', 'tool_result_chars'):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < (1 if name == 'tool_result_chars' else 0):
                 raise ValueError('Invalid execution control: ' + name)
-        if self.final_response_retries > 1:
-            raise ValueError('Only one supplementary final response is allowed')
 
 
 @dataclass
@@ -225,10 +227,12 @@ class RunState:
     redirected_question: bool = False
     step_limit: int | None = None
     write_counts: dict[str, int] = field(default_factory=dict)
-    nudged_intent: bool = False
+    text_nudged: bool = False
+    finish_rejections: int = 0
     stall_notices: int = 0
     pm_consultation: bool = False
     progress: TaskProgress = field(default_factory=TaskProgress)
+    before_digest: dict | None = None
 
 
 @dataclass
@@ -253,9 +257,8 @@ class RunResult:
     tool_checks: list[dict] = field(default_factory=list)
     delivery: dict = field(default_factory=dict)
     attempts: list[dict] = field(default_factory=list)
-    supplementary_final: bool = False
-    forced_final: bool = False
     progress: TaskProgress | None = None
+    verification: dict | None = None
 
     @property
     def waiting_for_human(self) -> bool:
@@ -448,29 +451,6 @@ def repeated_reads(outcomes: list[ToolOutcome], limit: int) -> bool:
     return repeats >= limit or total_repeats >= 2 * limit
 
 
-_ACTION_INTENT = re.compile(
-    r"^(?:(?:let me|(?:(?:next|now),?\s+)?i(?:['’]ll| will))\s+"
-    r"(?:(?:now|first)\s+)?(?:start by\s+)?"
-    r"(?:read(?:ing)?|check(?:ing)?(?!\s+again\b)|inspect(?:ing)?|look(?:ing)?|open(?:ing)?|"
-    r"revis(?:e|ing)|edit(?:ing)?|updat(?:e|ing)|fix(?:ing)?|writ(?:e|ing)|creat(?:e|ing)|"
-    r"implement(?:ing)?|run(?:ning)?|test(?:ing)?|delegat(?:e|ing)|merg(?:e|ing)|verif(?:y|ying))\b"
-    r"|(?:接下来[，,]?我会|我接下来会|我会?先|让我先?)(?:读取?|查看|检查|修改|编写|实现|运行|测试)(?!了|过))",
-    re.I,
-)
-
-
-def _is_intent_only(text: str) -> bool:
-    """Only a pending action in the closing sentence invalidates a handoff."""
-    tail = re.split(r'(?<=[.!?])\s+|(?<=[。！？])|\n+', text.strip().rstrip('*。！？'))[-1]
-    tail = tail.lstrip('>*- \t')
-    action = _ACTION_INTENT.match(tail)
-    if not action or re.match(r'\s*[:：]\s*\S', tail[action.end():]):
-        return False
-    return not re.search(
-        r"\b(?:if (?:you|needed|necessary|requested|desired)|unless|notify|happy to|glad to"
-        r"|once|when|after|later|in a follow-up)\b|如果|如需|若需|待|等", tail, re.I)
-
-
 _QUESTION_MARK = re.compile(r"""[?？](?=\s|$|["'”’)\]*])""")
 _DECISION_REQUEST = re.compile(
     r"\b(?:like|need|await(?:ing)?|want)\s+your\s+(?:sign-?off|approval|confirmation|go-ahead|decision)\b"
@@ -511,6 +491,7 @@ class Agent:
         on_trace: TraceCallback | None = None,
         budget_provider=None,
         evidence_provider: Callable[[str], EvidenceStore] | None = None,
+        verification_provider: Callable[[str], dict] | None = None,
     ) -> None:
         self.spec = spec
         self._rt = runtime
@@ -520,6 +501,7 @@ class Agent:
         self._on_trace = on_trace
         self._budget_provider = budget_provider
         self._evidence_provider = evidence_provider
+        self._verification_provider = verification_provider
         self._b_tools, self._all_tools, self._schemas = self._build_toolset()
 
     def _evidence(self, state):
@@ -536,8 +518,11 @@ class Agent:
             max_steps: int | None = None, pm_consultation: bool = False) -> RunResult:
         start = self._clock()
         messages = [self._system_message(user_input), *(history or [])]
+        before = (workspace_digest(self._rt, self.spec.agent_id)
+                  if self.spec.completion == 'finish' and not pm_consultation and not self._verification_provider
+                  else None)
         state = RunState(self.spec.agent_id, task_id, messages, first_new=len(messages),
-                         step_limit=max_steps, pm_consultation=pm_consultation)
+                         step_limit=max_steps, pm_consultation=pm_consultation, before_digest=before)
         messages.append({"role": "user", "content": user_input})
         self._trace(state, "agent_start", messages=messages)
         return self._drive(state, start)
@@ -579,6 +564,12 @@ class Agent:
         while True:
             while state.queued:
                 call = state.queued.pop(0)
+                if (self.spec.completion == 'finish' and not state.pm_consultation
+                        and call.get("name") == FINISH):
+                    done = self._handle_finish_call(state, call, start)
+                    if done is not None:
+                        return done
+                    continue
                 outcome = self._dispatch(state, call)
                 if isinstance(outcome, HumanRequest):
                     return self._suspend(state, outcome, start)
@@ -611,14 +602,15 @@ class Agent:
                 if stopped:
                     return self._finish(state, start, False, stopped, self._stopped(state, stopped))
             left = limit - state.steps
-            local_last = left == 1
             if budget:
                 shared_left = budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls)
-                local_last = local_last and shared_left > 1
                 left = min(left, shared_left)
             closing = bool(self.spec.finalize_steps and left <= self.spec.finalize_steps)
             state.final_only = bool(self.spec.finalize_steps and left <= 1)
+            use_finish = self.spec.completion == 'finish' and not state.pm_consultation
             blocked = set()
+            if state.pm_consultation:
+                blocked.add(FINISH)
             if closing or budget and budget.phase == 'recovery':
                 blocked.update(CLOSING_BLOCKED_TOOLS)
             elif budget and not budget.can_web(state.agent_id):
@@ -626,14 +618,27 @@ class Agent:
             for tool_name, tool in self._internal.items():
                 if tool.available and not tool.available(state.agent_id, state.task_id):
                     blocked.add(tool_name)
-            schemas = [] if state.final_only else [s for s in self._schemas if _tool_name(s) not in blocked]
+            if state.final_only:
+                schemas = [FINISH_SCHEMA] if use_finish else []
+            else:
+                schemas = [s for s in self._schemas if _tool_name(s) not in blocked]
             control = ''
             if self.spec.finalize_steps or budget:
+                if state.final_only:
+                    phase_msg = ('FINAL CALL ONLY: call finish(summary, artifacts, checks, open_issues) now '
+                                 'with actual saved paths, checks actually run, and open issues.'
+                                 if use_finish else
+                                 'FINAL RESPONSE ONLY. State actual artifacts, checks and limitations.')
+                elif closing:
+                    phase_msg = ('CLOSING: merge existing work, save required artifacts, perform one focused '
+                                 'check, then call finish(summary, artifacts, checks, open_issues).'
+                                 if use_finish else
+                                 'CLOSING: merge existing work, save required artifacts, perform one focused check and deliver.')
+                else:
+                    phase_msg = ('Write the smallest required artifact early, then improve it. Batch essential '
+                                 'human questions. Keep temporary validation files; avoid optional cleanup.')
                 control = ('Execution control: ' + json.dumps(budget.snapshot() if budget else {})
-                    + f'; calls left for this attempt including this call: {left}. '
-                    + ('FINAL RESPONSE ONLY. State actual artifacts, checks and limitations.' if state.final_only else
-                       'CLOSING: merge existing work, save required artifacts, perform one focused check and deliver.'
-                       if closing else 'Write the smallest required artifact early, then improve it. Batch essential human questions. Keep temporary validation files; avoid optional cleanup.'))
+                           + f'; calls left for this attempt including this call: {left}. ' + phase_msg)
             if state.written and (self.spec.context_chars or self.spec.finalize_steps or budget):
                 shown_paths = state.written[-12:]
                 written_json = json.dumps(shown_paths, ensure_ascii=False)
@@ -729,12 +734,12 @@ class Agent:
             _add_usage(state.usage, resp.usage)
             finish = getattr(resp, "finish_reason", None)  # runtimes without it never report a cut
             if not resp.tool_calls and (not (resp.content or '').strip() or finish == "length"):
-                # An empty or cut-off reply is not an answer. Ask once for a short one, then stop.
+                # An empty or cut-off reply is not an answer.
                 self._trace(state, "model_response", message=_assistant_message(resp),
                             usage=resp.usage, finish_reason=finish)
-                if self.spec.final_response_retries and (left <= 1
-                        or state.messages[-1].get('content') == CUT_OFF_NOTICE):
-                    return self._retry_final(state, start, budget, owner)
+                if use_finish and state.final_only:
+                    reason = 'max_steps' if state.steps >= limit else 'goal_budget'
+                    return self._finish_program_handoff(state, start, reason)
                 if state.messages[-1].get("content") == CUT_OFF_NOTICE:
                     return self._finish(state, start, False, "llm_error",
                                         state.last_text or "The model's replies were empty or cut off.")
@@ -747,34 +752,45 @@ class Agent:
             if not resp.tool_calls:
                 # A conversational question never reaches the human handler. Give
                 # the goal owner one chance to route it, within the normal budget.
-                if (owner and self.spec.allow_ask_human and left > 2
-                        and not state.redirected_question and not state.written
-                        and _needs_human_redirect(resp.content, state.outcomes)):
-                    state.redirected_question = True
-                    state.messages.append({'role': 'user', 'content': (
-                        'Execution control: a prose question cannot pause this run. If input is needed, '
-                        'use ask_human now. Otherwise finish the requested work. Never assume approval. '
-                        'If already done, return the actual handoff and limitations.')})
+                question_redirect = (
+                    owner and self.spec.allow_ask_human and left > 2
+                    and not state.redirected_question and not state.written
+                    and _needs_human_redirect(resp.content, state.outcomes)
+                )
+                if not use_finish:
+                    if question_redirect:
+                        state.redirected_question = True
+                        state.messages.append({'role': 'user', 'content': (
+                            'Execution control: a prose question cannot pause this run. If input is needed, '
+                            'use ask_human now. Otherwise finish the requested work. Never assume approval. '
+                            'If already done, return the actual handoff and limitations.')})
+                        continue
+                    return self._finish(state, start, True, "final_answer", resp.content)
+                if state.final_only:
+                    reason = 'max_steps' if state.steps >= limit else 'goal_budget'
+                    return self._finish_program_handoff(state, start, reason)
+                if not state.text_nudged:
+                    state.text_nudged = True
+                    if question_redirect:
+                        state.redirected_question = True
+                        state.messages.append({'role': 'user', 'content': (
+                            'Execution control: a prose question cannot pause this run. If input is needed, '
+                            'use ask_human now. Otherwise finish the requested work. Never assume approval. '
+                            'If already done, call finish(...) with the actual handoff and limitations.')})
+                    else:
+                        state.messages.append({'role': 'user', 'content': (
+                            'Execution control: To deliver, call finish(...). To ask the human, call '
+                            'ask_human. Otherwise continue with tools.')})
                     continue
-                if not state.pm_consultation and _is_intent_only(resp.content):
-                    if left <= 1:
-                        reason = 'max_steps' if state.steps >= limit else 'goal_budget'
-                        return self._finish(state, start, False, reason, self._stopped(state, reason))
-                    if state.nudged_intent:
-                        return self._finish(state, start, False, 'empty_final',
-                                            'The reply repeated a plan without delivering a result.')
-                    state.nudged_intent = True
-                    instruction = ('Report the actual delivery or a concrete blocker.'
-                                   if left == 2 or not schemas else
-                                   'Execute the next action now, or report the actual delivery or a concrete blocker.')
-                    state.messages.append({'role': 'user', 'content':
-                        'Execution control: a plan alone does not deliver the task. ' + instruction})
-                    continue
-                forced = state.final_only and local_last and (
-                    state.stall_notices > 0 or any(o.name in READ_TOOLS and o.error_type == 'no_progress'
-                                                   for o in state.outcomes))
-                return self._finish(state, start, True, "final_answer", resp.content, forced_final=forced)
-            state.queued = [dict(call, cut_off=finish == 'length') for call in resp.tool_calls]
+                return self._verify_and_complete(
+                    state, start,
+                    {'summary': resp.content, 'artifacts': [], 'checks': [], 'open_issues': []},
+                    source='text_fallback',
+                )
+            state.text_nudged = False
+            batch_size = len(resp.tool_calls)
+            state.queued = [dict(call, cut_off=finish == 'length', batch_size=batch_size)
+                            for call in resp.tool_calls]
 
     def _record(self, state: RunState, call_id: str, name: str, args, result: ToolResult) -> None:
         if result.ok and name == 'write_file' and isinstance(args, dict) and isinstance(args.get('path'), str):
@@ -828,49 +844,82 @@ class Agent:
         state.outcomes.append(outcome)
         state.progress.observe(outcome)
 
-    def _retry_final(self, state, start, budget, owner):
-        """One independent, tool-free reply; never promote reasoning to a final answer."""
-        # A worker may spend one ordinary call, never the owner's reserved
-        # capacity or the separate goal-level supplementary response.
-        if budget:
-            allowed = budget.take_final_call(True) if owner else budget.take_call(False) is None
-            if not allowed:
-                return self._finish(state, start, False, 'empty_final', self._stopped(state, 'empty_final'))
-        state.steps += 1
-        state.final_only = True
-        state.messages.append({'role': 'user', 'content':
-            'The final reply had no usable answer. This is the sole supplementary response. '
-            'Do not reason at length or request tools. Give a short user-facing handoff: actual saved '
-            'paths, checks actually run and unresolved requirements. Do not claim acceptance.'
-            '\nPaths observed in successful writes: ' + json.dumps(state.written)})
-        # Use a short, independent handoff prompt instead of replaying the
-        # tool-heavy context that produced the empty answer.
-        lazy = self.spec.context_mode == 'lazy'
-        references, evidence = self._evidence_view(state)
-        messages = compact_messages(state.messages, state.first_new, references, evidence,
-                                    max_chars=handoff_chars(state.messages, state.first_new, self.spec.context_chars, lazy),
-                                    result_chars=min(self.spec.tool_result_chars, 350),
-                                    lazy=lazy)
-        messages = merge_user_messages(messages)
-        self._trace(state, 'model_request', messages=messages, raw_messages=state.messages,
-                    tools=[], step=state.steps, closing=True, final_response_retry=True,
-                    budget=budget.snapshot() if budget else None)
-        try:
-            resp = self._rt.chat(messages, None, agent_id=state.agent_id, task_id=state.task_id,
-                                 temperature=self.spec.temperature)
-        except Exception as exc:
-            return self._finish(state, start, False, 'empty_final', f'Final supplementary reply failed: {exc!r}')
-        _add_usage(state.usage, resp.usage)
-        state.messages.append(_assistant_message(resp))
-        self._trace(state, 'model_response', message=state.messages[-1], usage=resp.usage,
-                    finish_reason=getattr(resp, 'finish_reason', None), final_response_retry=True)
-        for call in resp.tool_calls or []:
-            self._record(state, call.get('id', ''), call.get('name', ''), call.get('args'),
-                         _error('closing', 'Supplementary response cannot execute any tools.'))
-        if (resp.tool_calls or not (resp.content or '').strip() or getattr(resp, 'finish_reason', None) == 'length'
-                or (not state.pm_consultation and _is_intent_only(resp.content))):
-            return self._finish(state, start, False, 'empty_final', self._stopped(state, 'empty_final'))
-        return replace(self._finish(state, start, True, 'final_answer', resp.content), supplementary_final=True)
+    def _handle_finish_call(self, state: RunState, call: dict, start: float) -> RunResult | None:
+        call_id, args = call.get("id", ""), call.get("args")
+        if call.get("batch_size", 1) > 1:
+            self._record(state, call_id, FINISH, args,
+                         _error("invalid_args", "Call `finish` alone after your other tool calls complete."))
+            return None
+        if not isinstance(args, dict):
+            cause = ('Arguments cut off at the token limit (finish_reason=length)'
+                     if call.get('cut_off') else 'Invalid JSON')
+            self._record(state, call_id, FINISH, args,
+                         _error("invalid_args", f"{cause} for `finish`. Call `finish` with a valid JSON object."))
+            return None
+        parsed, err = parse_finish_args(args)
+        if err is not None:
+            self._record(state, call_id, FINISH, args, _error("invalid_args", err))
+            return None
+        return self._verify_and_complete(state, start, parsed, source="finish_tool", call_id=call_id, raw_args=args)
+
+    def _verify_and_complete(
+        self,
+        state: RunState,
+        start: float,
+        parsed: dict,
+        *,
+        source: Literal["finish_tool", "text_fallback"],
+        call_id: str | None = None,
+        raw_args: dict | None = None,
+    ) -> RunResult | None:
+        vctx = self._verification_provider(state.task_id) if self._verification_provider else {}
+        before = vctx.get("before_digest", state.before_digest)
+        prior = vctx.get("prior_progress", [])
+        effective = TaskProgress.combine([*prior, state.progress]) if prior else state.progress
+        unmerged = [b for b in vctx.get("unmerged_branches", []) if b not in effective.merged_branches]
+        report = verify_finish(
+            runtime=self._rt,
+            agent_id=state.agent_id,
+            progress=effective,
+            summary=parsed["summary"],
+            artifacts=parsed["artifacts"],
+            checks=parsed["checks"],
+            open_issues=parsed["open_issues"],
+            before_digest=before,
+            unmerged_branches=unmerged,
+            source=source,
+        )
+        data = report.to_dict()
+        if report.hard_fails:
+            if source == "finish_tool" and state.finish_rejections < 2 and not state.final_only:
+                state.finish_rejections += 1
+                self._trace(state, "finish_verification", accepted=False, unverified=False, report=data)
+                self._record(state, call_id or "", FINISH, raw_args,
+                             _error("verification_failed", format_rejection(report)))
+                return None
+            self._trace(state, "finish_verification", accepted=True, unverified=True, report=data)
+            if source == "finish_tool":
+                self._record(state, call_id or "", FINISH, raw_args,
+                             ToolResult(True, "Finish recorded as unverified.", None, 0))
+                state.messages.append({"role": "assistant", "content": parsed["summary"]})
+            state.progress.verification_note = report.fact_summary()
+            return self._finish(state, start, False, "unverified_finish", parsed["summary"], verification=data)
+
+        self._trace(state, "finish_verification", accepted=True, unverified=False, report=data)
+        if source == "finish_tool":
+            self._record(state, call_id or "", FINISH, raw_args,
+                         ToolResult(True, "Delivery verified.", None, 0))
+            state.messages.append({"role": "assistant", "content": parsed["summary"]})
+        state.progress.verification_note = report.fact_summary()
+        return self._finish(state, start, True, "final_answer", parsed["summary"], verification=data)
+
+    def _finish_program_handoff(self, state: RunState, start: float, reason: StopReason) -> RunResult:
+        partial = self._finish(state, start, False, reason, self._stopped(state, reason))
+        if hasattr(self._rt, "create_sandbox"):
+            observed = delivery_inventory(self._rt, [state.agent_id], state.agent_id)
+            delivery, summary = delivery_handoff(state.task_id, partial, observed)
+            return replace(partial, output=summary, delivery=delivery)
+        return partial
 
     def _suspend(self, state: RunState, request: HumanRequest, start: float) -> RunResult:
         log.info("%s/%s waiting for human (%s)", state.agent_id, state.task_id, request.kind)
@@ -889,12 +938,13 @@ class Agent:
         *,
         fingerprint: str | None = None,
         suspension: Suspension | None = None,
-        forced_final: bool = False,
+        verification: dict | None = None,
     ) -> RunResult:
         state.active_ms += int((self._clock() - start) * 1000)
         self._trace(state, "agent_pause" if suspension else "agent_finish", ok=ok,
                     stop_reason=reason, output=output, active_ms=state.active_ms,
-                    usage=state.usage, new_messages=state.messages[state.first_new:], forced_final=forced_final)
+                    usage=state.usage, new_messages=state.messages[state.first_new:],
+                    verification=verification)
         return RunResult(
             ok=ok,
             stop_reason=reason,
@@ -905,8 +955,8 @@ class Agent:
             new_messages=state.messages[state.first_new:],
             error_fingerprint=fingerprint,
             suspension=suspension,
-            forced_final=forced_final,
             progress=copy.deepcopy(state.progress),
+            verification=verification,
             tool_checks=[{'tool': item.name, 'ok': item.ok, 'error_type': item.error_type,
                           'output': item.output_excerpt, 'attempt_id': state.attempt_id}
                          for item in state.outcomes if item.name in {'run_tests', 'run_python'}],
@@ -1077,6 +1127,8 @@ class Agent:
             raise ValueError(f"`{ASK_HUMAN}` is reserved for the agent loop")
         if self.spec.context_chars and 'read_evidence' in self._internal:
             raise ValueError('read_evidence is reserved for the agent loop')
+        if self.spec.completion == 'finish' and FINISH in self._internal:
+            raise ValueError(f"`{FINISH}` is reserved for the agent loop")
 
         b_schemas = self._rt.list_tools()
         b_names = {_tool_name(s) for s in b_schemas}
@@ -1088,6 +1140,8 @@ class Agent:
             b_names = set(self.spec.tools)
 
         local_names = set(self._internal) | {ASK_HUMAN}
+        if self.spec.completion == 'finish':
+            local_names.add(FINISH)
         clash = b_names & local_names
         if clash:
             raise ValueError(f"orchestrator tools clash with runtime tools: {sorted(clash)}")
@@ -1097,6 +1151,9 @@ class Agent:
         if self.spec.allow_ask_human:
             schemas.append(ASK_HUMAN_SCHEMA)
             all_names.add(ASK_HUMAN)
+        if self.spec.completion == 'finish':
+            schemas.append(FINISH_SCHEMA)
+            all_names.add(FINISH)
         if self.spec.context_chars:
             schemas.append({'type': 'function', 'function': {'name': 'read_evidence',
                 'description': 'Read retained tool evidence by ID (e1, e2, ...) within this goal, '
@@ -1118,6 +1175,12 @@ class Agent:
                 content += "\n\n## Lessons from your past tasks\n" + recalled.strip()
         if self.spec.context_chars:
             content += CONTEXT_GUIDANCE
+        if self.spec.completion == 'finish':
+            content += (
+                "\nTo complete the task, call finish(summary, artifacts, checks, open_issues) alone "
+                "after all edits and checks. Only list real workspace paths and checks actually run; "
+                "put unresolved gaps or failing checks in open_issues."
+            )
         return {"role": "system", "content": content}
 
 
