@@ -112,7 +112,9 @@ def test_recovery_includes_failed_delegates_changes_and_open_issues(tmp_path):
     rt = FakeRuntime([call('delegate', {'agent': 'dev-1', 'task': 'review'}),
                       call('write_file', {'path': 'report.md'}), bad, bad, bad,
                       call('list_dir'), call('list_dir'), call('list_dir'),
-                      call('finish', {'summary': 'recovered'})], tools=ALL_TOOLS,
+                      # dev-1's open issue comes back to the lead as R1 and must be accounted for.
+                      call('finish', {'summary': 'recovered', 'open_issues': ['R1: sources still unverified']})],
+                     tools=ALL_TOOLS,
                      results={'write_file': write}, root=tmp_path)
     result = Team(rt, goal_policy=GoalPolicy(recovery_rounds=1),
                   spec_overrides={'max_steps': 4, 'completion': 'finish'}).assign('review')

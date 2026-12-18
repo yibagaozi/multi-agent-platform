@@ -206,6 +206,9 @@ class Team:
         self._texts: dict[str, str] = {}  # task id -> the brief it was started with
         self._waiting: dict[str, _Waiting] = {}  # the lead's task id -> its conversation while it delegates
         self._task_before: dict[str, dict | None] = {}  # active task id -> post-sync workspace digest
+        # delegator's task id -> issues its teammates reported back (R1, R2, ...); its finish must
+        # name each one as resolved or open.
+        self._reported_issues: dict[str, list[dict]] = {}
 
         self.members: dict[str, Member] = {}
         for agent_id, role in roster:
@@ -451,7 +454,8 @@ class Team:
         with self._lock:
             before = self._task_before.get(task_id)
             record = self._goal_records.get(root)
-            return verification_context(before, record, task_id)
+            reported = [dict(item) for item in self._reported_issues.get(task_id, [])]
+        return {**verification_context(before, record, task_id), 'reported_issues': reported}
 
     def _can_delegate(self, agent_id: str, task_id: str) -> bool:
         """Whether at least one delegation target could pass depth, cycle and budget checks."""
@@ -687,6 +691,20 @@ class Team:
                         record = self._goal_records.get(ctx.task_id.split('.')[0])
                         if record is not None:
                             record['interrupted_subtasks'].append(note)
+        reported = [(target, sub_id, text) for target, sub_id, res in results
+                    for text in (res.verification or {}).get('open_issues') or []]
+        if reported:
+            with self._lock:
+                issues = self._reported_issues.setdefault(ctx.task_id, [])
+                added = []
+                for target, sub_id, text in reported:
+                    added.append({'id': f'R{len(issues) + 1}', 'from': target, 'subtask': sub_id, 'text': text})
+                    issues.append(added[-1])
+            lines = "\n".join(f"- {item['id']} ({item['from']}): {_clip(item['text'], 400)}" for item in added)
+            parts.append("Issues your teammates reported back:\n" + lines + "\nBefore you deliver, fix each one "
+                         "or decide to leave it open, giving reported problems priority over new work. In finish, "
+                         "account for every ID: fixed ones in resolved_issues (\"R1: what you changed\"), the rest "
+                         "in open_issues (\"R2: why it stays open\").")
         if waiting and waiting.answered:  # said in a side run, so this run has not seen it yet
             notes = "\n".join(f"- {asker} asked: {question}\n  You answered: {answer}"
                               for asker, question, answer in waiting.answered)

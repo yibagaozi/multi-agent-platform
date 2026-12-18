@@ -29,8 +29,9 @@ from .contracts import LLMResponse, RuntimeAPI, ToolResult
 from .tracing import TraceCallback, emit
 from .context import compact_messages, merge_user_messages, message_size
 from .delivery import handoff as delivery_handoff, inventory as delivery_inventory, workspace_digest
-from .finish import FINISH, FINISH_SCHEMA, format_rejection, parse_finish_args, verify_finish
-from .progress import TaskProgress, _norm_path as _workspace_path
+from .finish import (FINISH, FINISH_SCHEMA, carry_unaccounted_issues, format_rejection, parse_finish_args,
+                     verify_finish)
+from .progress import TaskProgress, _norm_path as _workspace_path, _short
 from .evidence import EvidenceData, EvidenceStore, recent_evidence
 
 log = logging.getLogger(__name__)
@@ -534,6 +535,12 @@ class Agent:
                                  'human questions. Keep temporary validation files; avoid optional cleanup.')
                 control = ('Execution control: ' + json.dumps(budget.snapshot() if budget else {})
                            + f'; calls left for this attempt including this call: {left}. ' + phase_msg)
+                reported = self._reported_issues(state) if use_finish and (closing or state.final_only) else []
+                if reported:
+                    control += ('\nTeammate-reported issues to account for in finish (resolved_issues if fixed, '
+                                'otherwise open_issues): ' + '; '.join(
+                                    f"{item['id']} ({item['from']}): {_short(item['text'], 120)}"
+                                    for item in reported[-8:]))
             if state.written and (self.spec.context_chars or self.spec.finalize_steps or budget):
                 shown_paths = state.written[-12:]
                 written_json = json.dumps(shown_paths, ensure_ascii=False)
@@ -741,7 +748,16 @@ class Agent:
             before_digest=before,
             unmerged_branches=unmerged,
             source=source,
+            reported_issues=vctx.get("reported_issues", []),
+            resolved_issues=parsed.get("resolved_issues", []),
         )
+        can_retry = (state.finish_rejections < 2 and not state.final_only
+                     and (source == "finish_tool" or not state.text_fallback_rejected and left > 1))
+        if report.unaccounted_issues and not can_retry:
+            # No further attempt: deliver, but never drop a teammate's reported problem silently.
+            carried = carry_unaccounted_issues(report)
+            parsed = {**parsed, "summary": parsed["summary"] + "\n\nIssues teammates reported that were not "
+                      "addressed before delivery:\n" + "\n".join(f"- {line}" for line in carried)}
         data = report.to_dict()
         if report.hard_fails:
             if source == "finish_tool" and state.finish_rejections < 2 and not state.final_only:
@@ -779,6 +795,11 @@ class Agent:
         state.progress.verification_note = report.fact_summary()
         return self._finish(state, start, True, "final_answer", parsed["summary"], verification=data)
 
+    def _reported_issues(self, state: RunState) -> list[dict]:
+        if not self._verification_provider:
+            return []
+        return self._verification_provider(state.task_id).get("reported_issues", [])
+
     def _finish_program_handoff(
         self, state: RunState, start: float, reason: StopReason, *, verification: dict | None = None
     ) -> RunResult:
@@ -786,7 +807,12 @@ class Agent:
         if hasattr(self._rt, "create_sandbox"):
             observed = delivery_inventory(self._rt, [state.agent_id], state.agent_id)
             delivery, summary = delivery_handoff(state.task_id, partial, observed)
-            return replace(partial, output=summary, delivery=delivery)
+            partial = replace(partial, output=summary, delivery=delivery)
+        reported = [] if verification is not None else self._reported_issues(state)
+        if reported:  # no finish named them, so the handoff must
+            partial = replace(partial, output=partial.output + "\n\nIssues teammates reported, resolution not "
+                              "confirmed:\n" + "\n".join(f"- {item['id']} ({item['from']}): {item['text']}"
+                                                           for item in reported))
         return partial
 
     def _suspend(self, state: RunState, request: HumanRequest, start: float) -> RunResult:

@@ -46,6 +46,15 @@ FINISH_SCHEMA = {
                     "items": {"type": "string"},
                     "description": "Known gaps, failing checks, or limitations; [] if none.",
                 },
+                "resolved_issues": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Teammate-reported issues (IDs R1, R2, ...) you fixed, each with what you "
+                        "changed, e.g. 'R1: removed the unsourced claim'. Every reported ID must "
+                        "appear here or in open_issues."
+                    ),
+                },
             },
             "required": ["summary", "artifacts", "checks", "open_issues"],
         },
@@ -57,6 +66,7 @@ _PLACEHOLDER_RE = re.compile(
     re.I,
 )
 _MAX_INSPECT_BYTES = 2 * 1024 * 1024
+_ISSUE_ID_RE = re.compile(r"\bR\d+\b")
 
 
 @dataclass
@@ -69,6 +79,10 @@ class VerificationReport:
     declared_checks: list[str] = field(default_factory=list)
     open_issues: list[str] = field(default_factory=list)
     source: Literal["finish_tool", "text_fallback"] = "finish_tool"
+    resolved_issues: list[str] = field(default_factory=list)
+    # Teammate-reported issues the finish neither resolved nor left open, and their hard fails.
+    unaccounted_issues: list[dict] = field(default_factory=list)
+    issue_fails: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -80,6 +94,8 @@ class VerificationReport:
             "declared_checks": list(self.declared_checks),
             "open_issues": list(self.open_issues),
             "source": self.source,
+            "resolved_issues": list(self.resolved_issues),
+            "unaccounted_issues": [item["id"] for item in self.unaccounted_issues],
         }
 
     def fact_summary(self) -> str:
@@ -99,7 +115,7 @@ def parse_finish_args(args: dict) -> tuple[dict | None, str | None]:
     if not isinstance(summary, str) or not summary.strip():
         return None, "`finish` requires a non-empty `summary` string."
     parsed: dict = {"summary": summary.strip()}
-    for key in ("artifacts", "checks", "open_issues"):
+    for key in ("artifacts", "checks", "open_issues", "resolved_issues"):
         raw = args.get(key)
         if raw is None:
             parsed[key] = []
@@ -147,6 +163,8 @@ def verify_finish(
     before_digest: dict | None = None,
     unmerged_branches: list[str] | None = None,
     source: Literal["finish_tool", "text_fallback"] = "finish_tool",
+    reported_issues: list[dict] | None = None,
+    resolved_issues: list[str] | None = None,
 ) -> VerificationReport:
     """Verify declared finish claims against observed TaskProgress and workspace state."""
     hard_fails: list[str] = []
@@ -292,6 +310,18 @@ def verify_finish(
     if all_unmerged:
         warnings.append(f"unmerged teammate branch(es): {', '.join(all_unmerged)}")
 
+    # A teammate's check is only useful if its findings reach the delivery: each reported issue
+    # must be named as fixed (resolved_issues) or as still open (open_issues).
+    resolved_issues = list(resolved_issues or [])
+    named = set(_ISSUE_ID_RE.findall(" ".join([*resolved_issues, *open_issues])))
+    unaccounted = [item for item in reported_issues or () if item["id"] not in named]
+    issue_fails = [
+        f"teammate-reported issue {item['id']} ({item['from']}) not accounted for: {_short(item['text'], 160)}; "
+        f"fix it and list it in resolved_issues, or list it in open_issues"
+        for item in unaccounted
+    ]
+    hard_fails.extend(issue_fails)
+
     return VerificationReport(
         status="unverified" if hard_fails else "verified",
         hard_fails=hard_fails,
@@ -301,7 +331,29 @@ def verify_finish(
         declared_checks=list(checks),
         open_issues=list(open_issues),
         source=source,
+        resolved_issues=resolved_issues,
+        unaccounted_issues=unaccounted,
+        issue_fails=issue_fails,
     )
+
+
+def carry_unaccounted_issues(report: VerificationReport) -> list[str]:
+    """When no further finish attempt is possible, keep unaccounted reported issues as open issues.
+
+    Returns the added open-issue lines; the issue hard fails become a warning so they alone do not
+    turn an otherwise verified delivery into a failed one.
+    """
+    if not report.unaccounted_issues:
+        return []
+    added = [f"{item['id']} (reported by {item['from']}, not addressed before delivery): {item['text']}"
+             for item in report.unaccounted_issues]
+    report.open_issues.extend(added)
+    report.hard_fails = [fail for fail in report.hard_fails if fail not in report.issue_fails]
+    report.warnings.append("teammate-reported issues carried into open_issues: "
+                           + ", ".join(item["id"] for item in report.unaccounted_issues))
+    report.status = "unverified" if report.hard_fails else "verified"
+    report.unaccounted_issues, report.issue_fails = [], []
+    return added
 
 
 def format_rejection(report: VerificationReport) -> str:

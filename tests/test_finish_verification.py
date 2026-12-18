@@ -526,3 +526,45 @@ def test_n7_partial_delegate_counts_as_recorded_work(tmp_path):
     res = team.assign('build both')
     assert res.ok and res.progress.had_delegate_or_merge
     assert not res.verification['hard_fails']
+
+
+# --- Teammate-reported issues must be accounted for before delivery ----------------------
+
+
+def _review_team(tmp_path, lead_script):
+    scripts = {
+        'pm': [call('delegate', {'assignments': [{'agent': 'dev-1', 'task': 'check the figures'}]}), *lead_script],
+        'dev-1': [call(FINISH, {'summary': 'Figures checked', 'artifacts': [], 'checks': [],
+                                'open_issues': ['Section 1 claim about index holdings is unsourced']})],
+    }
+    rt = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts, root=tmp_path)
+    return rt, Team(rt, goal_policy=GoalPolicy(), spec_overrides={'completion': 'finish'})
+
+
+def test_reported_issue_must_be_resolved_or_left_open_before_delivery(tmp_path):
+    fixed = call(FINISH, {'summary': 'Delivered', 'artifacts': [], 'checks': [], 'open_issues': [],
+                          'resolved_issues': ['R1: removed the unsourced holdings claim']}, call_id='fin2')
+    rt, team = _review_team(tmp_path, [finish_call('Delivered'), fixed])
+    res = team.assign('Write the proposal')
+    lead = [c for c in rt.chat_calls if c['agent_id'] == 'pm']
+    handback = next(m['content'] for m in lead[1]['messages'] if m['role'] == 'tool')
+    assert 'R1 (dev-1): Section 1 claim about index holdings is unsourced' in handback
+    rejection = [m['content'] for m in lead[2]['messages'] if m['role'] == 'tool'][-1]
+    assert 'Finish rejected' in rejection and 'R1' in rejection
+    assert res.ok and res.verification['status'] == 'verified'
+    assert res.verification['resolved_issues'] == ['R1: removed the unsourced holdings claim']
+
+
+def test_reported_issue_named_in_open_issues_is_accepted(tmp_path):
+    rt, team = _review_team(tmp_path, [finish_call('Delivered', open_issues=['R1: no source given; kept as an assumption'])])
+    res = team.assign('Write the proposal')
+    assert res.ok and res.verification['status'] == 'verified'
+    assert len([c for c in rt.chat_calls if c['agent_id'] == 'pm']) == 2
+
+
+def test_unaccounted_issue_is_carried_into_the_delivery_when_no_retry_is_left(tmp_path):
+    rt, team = _review_team(tmp_path, [finish_call('Delivered', call_id=f'f{i}') for i in range(3)])
+    res = team.assign('Write the proposal')
+    assert res.ok and res.verification['status'] == 'verified'
+    assert any(issue.startswith('R1 (reported by dev-1, not addressed') for issue in res.verification['open_issues'])
+    assert 'not addressed before delivery' in res.output and 'index holdings' in res.output
