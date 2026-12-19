@@ -461,6 +461,7 @@ class Agent:
                         "declared_artifacts": [],
                         "declared_checks": [],
                         "open_issues": [],
+                        "review_findings": [],
                         "source": "finish_tool",
                     }
                     self._trace(state, "finish_verification", accepted=True, unverified=True, report=data)
@@ -526,13 +527,13 @@ class Agent:
             control = ''
             if self.spec.finalize_steps or budget:
                 if state.final_only:
-                    phase_msg = ('FINAL CALL ONLY: call finish(summary, artifacts, checks, open_issues) now '
-                                 'with actual saved paths, checks actually run, and open issues.'
+                    phase_msg = ('FINAL CALL ONLY: call finish now '
+                                 'with saved paths, checks run, open issues and any review findings.'
                                  if use_finish else
                                  'FINAL RESPONSE ONLY. State actual artifacts, checks and limitations.')
                 elif closing:
                     phase_msg = ('CLOSING: merge existing work, save required artifacts, perform one focused '
-                                 'check, then call finish(summary, artifacts, checks, open_issues).'
+                                 'check, then call finish alone.'
                                  if use_finish else
                                  'CLOSING: merge existing work, save required artifacts, perform one focused check and deliver.')
                 else:
@@ -748,6 +749,7 @@ class Agent:
             artifacts=parsed["artifacts"],
             checks=parsed["checks"],
             open_issues=parsed["open_issues"],
+            review_findings=parsed.get("review_findings", []),
             before_digest=before,
             unmerged_branches=unmerged,
             source=source,
@@ -1087,9 +1089,9 @@ class Agent:
             content += CONTEXT_GUIDANCE
         if self.spec.completion == 'finish':
             content += (
-                "\nTo complete the task, call finish(summary, artifacts, checks, open_issues) alone "
-                "after all edits and checks. Only list real workspace paths and checks actually run; "
-                "put unresolved gaps or failing checks in open_issues. If teammates reported issues "
+                "\nCall finish alone after all edits and checks. List only real workspace paths and "
+                "checks actually run. Put your own gaps and failing checks in open_issues and defects "
+                "in reviewed work in review_findings. If teammates reported issues "
                 "(R1, R2, ...), start an entry of resolved_issues or open_issues with each ID."
             )
         return {"role": "system", "content": content}

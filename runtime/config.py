@@ -15,7 +15,8 @@ EVENT_LOG = Path(os.getenv("EVENT_LOG", "logs/events.jsonl")).resolve()
 
 # docker runs each agent's commands in its own container. local runs them as plain processes.
 SANDBOX_MODE = os.getenv("SANDBOX_MODE", "docker")
-SANDBOX_IMAGE = os.getenv("SANDBOX_IMAGE", "multi-agent-sandbox")
+DEFAULT_SANDBOX_IMAGE = "multi-agent-sandbox:2"
+SANDBOX_IMAGE = os.getenv("SANDBOX_IMAGE", DEFAULT_SANDBOX_IMAGE)
 
 LLM_API_KEY = _env("LLM_API_KEY", "HKGAI_KEY")
 _BASE_URL = _env("LLM_BASE_URL", "HKGAI_URL", default="https://api1.hkgai.net/v1").rstrip("/")

@@ -86,3 +86,71 @@ def test_sigterm_removes_this_process_containers_before_exiting(monkeypatch):
     sandbox.remove_containers_on_terminate()
     handlers[sandbox.signal.SIGTERM](sandbox.signal.SIGTERM, None)
     assert removed == [True] and exits == [128 + sandbox.signal.SIGTERM]
+
+
+@pytest.mark.parametrize("image, expected", [
+    ("multi-agent-sandbox:2", True), ("multi-agent-sandbox:dev-2.1", True),
+    ("multi-agent-sandbox-safe", False), ("other/multi-agent-sandbox:2", False),
+    ("multi-agent-sandbox:", False),
+])
+def test_cleanup_matches_only_sandbox_repository(tmp_path, image, expected):
+    assert owned_stopped({**container(tmp_path), "image": image}, tmp_path) is expected
+
+
+NO_IMAGE = SimpleNamespace(returncode=1, stderr="Error response from daemon: No such image: x")
+
+
+def test_missing_default_image_is_built_with_git_trusting_the_mounts(monkeypatch):
+    builds = []
+
+    def run(command, **kwargs):
+        if command[1:3] == ["image", "inspect"]:
+            return NO_IMAGE
+        builds.append((command, kwargs["input"]))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(config, "SANDBOX_IMAGE", config.DEFAULT_SANDBOX_IMAGE)
+    monkeypatch.setattr(sandbox.subprocess, "run", run)
+    sandbox.ensure_image()
+    assert builds == [(["docker", "build", "--tag", "multi-agent-sandbox:2", "-"], sandbox.DOCKERFILE.read_text())]
+    assert 'git config --system --add safe.directory "*"' in builds[0][1]
+
+
+def test_stopped_docker_is_not_reported_as_a_missing_image(monkeypatch):
+    def run(command, **kwargs):
+        assert command[1] != "build"
+        return SimpleNamespace(returncode=1, stderr="Cannot connect to the Docker daemon")
+
+    monkeypatch.setattr(config, "SANDBOX_IMAGE", "course/custom:v1")
+    monkeypatch.setattr(sandbox.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="unavailable: Cannot connect"):
+        sandbox.ensure_image()
+
+
+@pytest.mark.parametrize("image, missing", [
+    ("multi-agent-sandbox:2", False), ("course/custom:v1", False), ("course/custom:v1", True),
+])
+def test_prebuilt_or_custom_image_never_builds(monkeypatch, image, missing):
+    def run(command, **kwargs):
+        assert command == ["docker", "image", "inspect", image]
+        return NO_IMAGE if missing else SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(config, "SANDBOX_IMAGE", image)
+    monkeypatch.setattr(sandbox.subprocess, "run", run)
+    if missing:
+        with pytest.raises(RuntimeError, match="Sandbox image missing: course/custom:v1"):
+            sandbox.ensure_image()
+    else:
+        sandbox.ensure_image()
+
+
+def test_image_build_error_includes_docker_diagnostic(monkeypatch):
+    def run(command, **kwargs):
+        if command[1] == "build":
+            raise sandbox.subprocess.CalledProcessError(1, command, stderr="base image unavailable")
+        return NO_IMAGE
+
+    monkeypatch.setattr(config, "SANDBOX_IMAGE", config.DEFAULT_SANDBOX_IMAGE)
+    monkeypatch.setattr(sandbox.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="multi-agent-sandbox:2.*base image unavailable"):
+        sandbox.ensure_image()

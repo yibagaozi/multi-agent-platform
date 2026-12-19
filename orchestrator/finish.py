@@ -21,8 +21,7 @@ FINISH_SCHEMA = {
         "description": (
             "Complete the task and deliver your final response. Call `finish` ALONE as the only "
             "tool call in its turn, after all edits and checks are done. Only list artifact paths "
-            "that exist in the workspace and checks you actually ran. List any failing checks, "
-            "limitations, or unverified requirements in `open_issues`."
+            "that exist in the workspace and checks you actually ran."
         ),
         "parameters": {
             "type": "object",
@@ -44,8 +43,15 @@ FINISH_SCHEMA = {
                 "open_issues": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": ("Known gaps, failing checks, or limitations, one per entry; when you reviewed or "
-                                    "checked work, each problem you found as its own entry. [] if none."),
+                    "description": ("Gaps, failed checks or limitations of your own work, one per entry. "
+                                    "Problems in work you reviewed go in review_findings. [] if none."),
+                },
+                "review_findings": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": ("Material problems in work you were asked to review or test, one per entry, "
+                                    "most serious first. Give the location, problem and proposed fix. "
+                                    "Skip cosmetic nits. Omit or use [] if none."),
                 },
                 "resolved_issues": {
                     "type": "array",
@@ -110,6 +116,7 @@ class VerificationReport:
     open_issues: list[str] = field(default_factory=list)
     source: Literal["finish_tool", "text_fallback"] = "finish_tool"
     resolved_issues: list[str] = field(default_factory=list)
+    review_findings: list[str] = field(default_factory=list)
     # Teammate-reported issues the finish neither resolved nor left open, and their hard fails.
     unaccounted_issues: list[dict] = field(default_factory=list)
     issue_fails: list[str] = field(default_factory=list)
@@ -123,6 +130,7 @@ class VerificationReport:
             "declared_artifacts": list(self.declared_artifacts),
             "declared_checks": list(self.declared_checks),
             "open_issues": list(self.open_issues),
+            "review_findings": list(self.review_findings),
             "source": self.source,
             "resolved_issues": list(self.resolved_issues),
             "unaccounted_issues": [item["id"] for item in self.unaccounted_issues],
@@ -145,7 +153,7 @@ def parse_finish_args(args: dict) -> tuple[dict | None, str | None]:
     if not isinstance(summary, str) or not summary.strip():
         return None, "`finish` requires a non-empty `summary` string."
     parsed: dict = {"summary": summary.strip()}
-    for key in ("artifacts", "checks", "open_issues", "resolved_issues"):
+    for key in ("artifacts", "checks", "open_issues", "resolved_issues", "review_findings"):
         raw = args.get(key)
         if raw is None:
             parsed[key] = []
@@ -195,6 +203,7 @@ def verify_finish(
     source: Literal["finish_tool", "text_fallback"] = "finish_tool",
     reported_issues: list[dict] | None = None,
     resolved_issues: list[str] | None = None,
+    review_findings: list[str] | None = None,
 ) -> VerificationReport:
     """Verify declared finish claims against observed TaskProgress and workspace state."""
     hard_fails: list[str] = []
@@ -327,7 +336,8 @@ def verify_finish(
     tests_check = progress.checks.get("run_tests")
     py_check = progress.checks.get("run_python")
     if tests_check is not None and not progress.edits_since_tests:
-        if tests_check.last_ok is False and not open_issues:
+        # A tester whose run exposes a defect reports it in review_findings.
+        if tests_check.last_ok is False and not open_issues and not review_findings:
             hard_fails.append(
                 "last check (run_tests) failed after the latest edit and open_issues is empty"
             )
@@ -360,6 +370,7 @@ def verify_finish(
         declared_artifacts=norm_artifacts + invalid_paths,
         declared_checks=list(checks),
         open_issues=list(open_issues),
+        review_findings=list(review_findings or ()),
         source=source,
         resolved_issues=resolved_issues,
         unaccounted_issues=unaccounted,

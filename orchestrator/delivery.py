@@ -126,6 +126,9 @@ def handoff(task_id, result, observed):
         if verification.get('unknowns'):
             vparts.append('未知项：' + '; '.join(verification['unknowns'])[:120])
         lines.append('；'.join(vparts))
+        if verification.get('review_findings'):
+            lines.append('复核发现的问题：')
+            lines.extend(f'- {item}' for item in verification['review_findings'])
         if verification.get('open_issues'):
             lines.append('声明的未解决问题：')
             lines.extend(f'- {_clip(item, 200)}' for item in verification['open_issues'][:8])

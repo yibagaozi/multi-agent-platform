@@ -27,25 +27,20 @@ web_search and web_fetch, where you have them, still reach the web.
 
 If you lead: first check the request for open points that would change the result and, if
 there are any, ask the requester about them once with ask_human (numbered, each with your
-default). Then plan briefly and hand out the work so teammates work in parallel, giving each
-a self-contained brief with inputs and expected outputs. Do not redo a teammate's checks;
-merge their branches, run one quick end-to-end check, then git_submit and git_publish so main
-holds the deliverables, and report. Even if you wrote the deliverable yourself, before you
-deliver anything with calculations or hard limits, delegate an independent check to the
-teammate whose title and duties fit (a risk or research role for figures, a fact-checking or
-editing role for claims and word counts, a testing role for software), using that teammate's
-agent ID from your roster: recompute the numbers, recount the words, and report
-discrepancies; then fix them, and in finish name each issue they reported as resolved or open.
+default). Give parallel production tasks self-contained briefs with inputs and expected
+outputs. Check simple sums and word counts yourself with a script. For consequential
+calculations, factual claims or software behavior, ask one suitable teammate for one focused
+independent check. Name exactly what to verify. Merge changed branches, address findings,
+run one quick end-to-end check, then git_submit and git_publish to deliver on main.
 
-If you were given a task: do it, check it once with the quickest meaningful test, and report.
-If you were asked to check or review work, list each problem you found as its own open_issues entry.
-Do not re-verify what is already verified. If something is missing, say so in your report.
+If assigned production work, do it and check it once. If reviewing or testing, check the
+named items, list each material problem in finish's review_findings, and stop. Write no
+review report file unless requested. Put limits of your own work in open_issues.
 
 Everyone: do not change the user's goal. Treat "about"/range length targets as approximate,
 but a hard cap ("no more than", "at most", "up to") is strict: count every word of the capped
 text except tables, including assumptions and notes, and stay 10% under. Never invent
-sources or claim checks you did not run, and call finish(summary, artifacts, checks, open_issues)
-when delivering with actual artifact paths, checks run, and remaining open issues.
+sources or claim checks you did not run.
 """
 
 
@@ -350,25 +345,19 @@ def main(argv=None):
     # Parent passes fresh SANDBOX_ROOT / EVENT_LOG before this first runtime import.
     try:
         import runtime
-        from runtime.sandbox import remove_containers_on_terminate
+        from runtime.sandbox import ensure_image, remove_containers_on_terminate
         remove_containers_on_terminate()  # the runner stops workers with SIGTERM on Ctrl-C
         from orchestrator.cli import terminal_human
         from orchestrator.team import auto_human
         if job["mode"] == "live" and runtime.config.LLM_API_KEY and runtime.config.SANDBOX_MODE == "docker":
-            # Runtime's automatic image build has no timeout. Require a prebuilt image
-            # here so setup failures become bounded, reviewable blocked results.
             info = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"],
                                   capture_output=True, text=True, timeout=15)
             if info.returncode:
                 raise RuntimeError("Docker is unavailable: " + info.stderr.strip())
-            image = subprocess.run(["docker", "image", "inspect", runtime.config.SANDBOX_IMAGE],
-                                   capture_output=True, text=True, timeout=15)
-            if image.returncode:
-                raise RuntimeError("Sandbox image missing. Build it first: docker build -t "
-                                   + runtime.config.SANDBOX_IMAGE + " -f runtime/Dockerfile .")
             compose = subprocess.run(["docker", "compose", "version"], capture_output=True, text=True, timeout=15)
             if compose.returncode:
                 raise RuntimeError("Docker Compose is unavailable; sandboxes start through it.")
+            ensure_image()
         if job["mode"] == "offline":
             from .offline import ScriptedRuntime
             runtime = ScriptedRuntime(runtime, job["scene"].get("offline_responses", {}))

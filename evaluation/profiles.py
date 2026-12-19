@@ -8,10 +8,10 @@ before optional research, extra analyses, decoration or strict word-count polish
 HTML artifact is required, write a usable HTML file early. Never claim a file exists until
 it has been written. Gather essential preference questions in one ask_human call. Retain
 temporary checks in .validation/ or .scratch/ until delivery; defer optional cleanup.
-Use the execution budget displayed each turn. Delegate independent work together; dependent
-verification follows the saved implementation. When closing, integrate existing branches,
-run one focused check, and call `finish(summary, artifacts, checks, open_issues, resolved_issues)` alone with
-real saved artifact paths, checks actually run, and any open issues or limitations.
+Use the budget displayed each turn. Parallelize independent production work. For any
+independent check, the lead assigns one focused reviewer after the relevant work is saved.
+Do not repeat completed checks. Call `finish` alone with saved paths, checks run, your own
+open_issues and any review_findings. Account for each teammate issue as resolved or open.
 Keep `summary` concise: lead with the outcome, list at most three main deliverables, then one
 short check/limitation note. Use Markdown bold and short bullets. Put detailed analysis in the
 deliverable files. Never claim unrun checks or omit material failed checks.

@@ -4,3 +4,5 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir pytest
+# Some Docker Desktop versions show bind mounts as root-owned, which makes Git refuse to use them.
+RUN git config --system --add safe.directory "*"

@@ -35,7 +35,7 @@ def inventory():
 
 
 def owned_stopped(container, project=PROJECT):
-    if container["state"] != "exited" or container["image"] != "multi-agent-sandbox":
+    if container["state"] != "exited" or not re.fullmatch(r"multi-agent-sandbox(?::[\w.-]+)?", container["image"]):
         return False
     match = re.fullmatch(r"agent-([0-9a-f]{8})-([A-Za-z0-9][A-Za-z0-9_-]*)", container["name"])
     if not match:

@@ -38,7 +38,8 @@ python -m evaluation run --suite evaluation/examples/offline-suite.json --mode o
 真实测试（需配置 HKGAI/DeepSeek 环境变量并启动 Docker）：
 
 ```powershell
-docker build -t multi-agent-sandbox -f runtime/Dockerfile .
+# 可选。首次运行会自动构建缺失的默认镜像。
+docker build -t multi-agent-sandbox:2 -f runtime/Dockerfile .
 python -m evaluation run --suite evaluation/suites/midtest/suite.json --human interactive --memory on
 ```
 

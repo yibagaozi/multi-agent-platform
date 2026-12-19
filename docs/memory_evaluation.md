@@ -33,7 +33,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m evaluation import-midtest --zip 'C:\Users\86135\Downloads\Mid_Test.zip' --out .evaluation/suites/midtest
 ```
 
-启动 Docker Desktop，预先构建运行时镜像：`docker build -t multi-agent-sandbox -f runtime/Dockerfile .`。在当前终端配置老师提供的 HKGAI 或 DeepSeek 环境变量。沿用 `runtime/config.py` 的 `HKGAI_KEY`、`HKGAI_URL`、`HKGAI_MODEL_NAME` 或 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`，不要把真实密钥写入配置或提交 Git。执行：
+启动 Docker Desktop。默认镜像缺失时会自动构建，也可提前运行 `docker build -t multi-agent-sandbox:2 -f runtime/Dockerfile .`。在当前终端配置老师提供的 HKGAI 或 DeepSeek 环境变量。沿用 `runtime/config.py` 的 `HKGAI_KEY`、`HKGAI_URL`、`HKGAI_MODEL_NAME` 或 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`，不要把真实密钥写入配置或提交 Git。执行：
 
 ```powershell
 .\.venv\Scripts\python.exe -m evaluation run --suite evaluation/suites/midtest/suite.json --human interactive --memory on

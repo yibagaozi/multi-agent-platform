@@ -623,3 +623,165 @@ def test_program_handoff_lists_issues_no_finish_accounted_for(tmp_path):
     data, text = handoff('t1', res, observed)
     assert 'R2: tests still flaky' in text and 'R1（qa）：claim is unsourced' in text
     assert data['outstanding_issues'][0]['id'] == 'R1'
+
+
+def test_review_findings_are_optional_and_validated():
+    from orchestrator.finish import FINISH_SCHEMA, parse_finish_args
+
+    schema = FINISH_SCHEMA['function']['parameters']
+    assert 'review_findings' not in schema['required']
+    assert schema['properties']['review_findings']['items'] == {'type': 'string'}
+    parsed, err = parse_finish_args({'summary': 'ok'})
+    assert err is None and parsed['review_findings'] == []
+    parsed, err = parse_finish_args({'summary': 'ok', 'review_findings': ['  defect  ', '  ']})
+    assert err is None and parsed['review_findings'] == ['defect']
+    for invalid in ('one string', [123]):
+        parsed, err = parse_finish_args({'summary': 'ok', 'review_findings': invalid})
+        assert parsed is None and 'review_findings' in err
+
+
+def test_review_findings_numbered_without_limits_and_missing_one_rejected(tmp_path):
+    findings = [f'Section {i} lacks support' for i in range(1, 17)]
+    limits = ['No interviews', 'No archive access', 'No translation checked']
+    answers = [f'R{i}: added source' for i in range(1, 17)]
+    scripts = {
+        'pm': [call('delegate', {'agent': 'dev-1', 'task': 'check claims'}),
+               call(FINISH, {'summary': 'done', 'resolved_issues': answers[:3] + answers[4:]}),
+               call(FINISH, {'summary': 'done', 'resolved_issues': answers})],
+        'dev-1': [call(FINISH, {'summary': 'reviewed', 'review_findings': findings, 'open_issues': limits})],
+    }
+    traces = []
+    rt = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts, root=tmp_path)
+    res = Team(rt, goal_policy=GoalPolicy(), spec_overrides={'completion': 'finish'},
+               on_trace=traces.append).assign('prepare report')
+    handback, rejection = tool_replies(res)[:2]
+    assert handback.count('(dev-1):') == 16
+    for i, finding in enumerate(findings, 1):
+        assert f'R{i} (dev-1): {finding}' in handback
+    assert 'no accounting needed' in handback and all(limit in handback for limit in limits)
+    assert 'No visible deliverable' not in handback and 'changed: none' in handback
+    assert 'fix each one' in handback and 'targeted edits' in handback
+    assert 'R4 (dev-1)' in rejection and 'R17' not in rejection
+    assert res.ok and res.verification['open_issues'] == []
+    review = next(e for e in traces if e['event'] == 'finish_verification' and e['agent_id'] == 'dev-1')
+    assert review['report']['review_findings'] == findings and review['report']['open_issues'] == limits
+
+
+def test_parallel_review_prioritizes_findings_and_preserves_legacy_per_teammate(tmp_path):
+    jobs = [{'agent': f'dev-{i}', 'task': 'check'} for i in range(1, 4)]
+    scripts = {
+        'pm': [call('delegate', {'assignments': jobs}), finish_call(open_issues=['R1, R2: deferred'])],
+        'dev-1': [finish_call(open_issues=['R6: legacy problem'])],
+        'dev-2': [call(FINISH, {'summary': 'checked', 'review_findings': ['[R13b] — new problem'],
+                                'open_issues': ['incomplete coverage']})],
+        'dev-3': [call(FINISH, {'summary': 'clean', 'review_findings': [], 'open_issues': []})],
+    }
+    rt = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts, root=tmp_path)
+    res = Team(rt, goal_policy=GoalPolicy(), spec_overrides={'completion': 'finish'}).assign('review')
+    handback = tool_replies(res)[0]
+    assert 'R1 (dev-2): new problem' in handback and 'R2 (dev-1): legacy problem' in handback
+    assert 'incomplete coverage' in handback and 'No visible deliverable' not in handback
+    assert res.ok and len(rt.chat_calls) == 5
+
+
+def test_nested_reviewer_returns_own_findings_after_accounting_for_child(tmp_path):
+    scripts = {
+        'pm': [call('delegate', {'agent': 'qa', 'task': 'review'}), finish_call(open_issues=['R1: deferred'])],
+        'qa': [call('delegate', {'agent': 'dev-1', 'task': 'check'}),
+               call(FINISH, {'summary': 'checked', 'review_findings': ['D1: broken link'],
+                             'resolved_issues': ['R1: corrected value'], 'open_issues': ['offline only']})],
+        'dev-1': [call(FINISH, {'summary': 'checked', 'review_findings': ['E4: wrong value']})],
+    }
+    rt = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts, root=tmp_path)
+    res = Team(rt, spec_overrides={'completion': 'finish'}).assign('review')
+    handback = tool_replies(res)[0]
+    assert res.ok and 'R1 (qa): D1: broken link' in handback and 'offline only' in handback
+    assert 'R2 (qa)' not in handback and 'wrong value' not in handback
+
+
+@pytest.mark.parametrize('entry, expected', [
+    ('R2 bucket', 'R2 bucket'), ('E4: unsupported', 'E4: unsupported'), ('D1: unsafe', 'D1: unsafe'),
+    ('R12a: miscount', 'miscount'), ('[R4] mismatch', 'mismatch'), ('(R3) – incorrect', 'incorrect'),
+    ('R5：缺失', '缺失'), ('R4 - fix', 'fix'), ('See R1: source', 'See R1: source'),
+    ('R1 (blocker): no source', '(blocker): no source'), ('R3 (should-fix): x', '(should-fix): x'),
+    ('R1–R5 (SHOULD-FIX) remain', 'R1–R5 (SHOULD-FIX) remain'), ('R1 – R5 remain', 'R1 – R5 remain'),
+    ('R2.5 API change', 'R2.5 API change'), ('R2-backed storage', 'R2-backed storage'),
+    ('R2 (us-east): bucket missing', 'R2 (us-east): bucket missing'),
+])
+def test_local_review_labels_only(entry, expected):
+    from orchestrator.team import _LOCAL_ISSUE_LABEL
+    assert _LOCAL_ISSUE_LABEL.sub('', entry) == expected
+
+
+def test_top_level_review_findings_survive_delivery_and_recovery(tmp_path):
+    from orchestrator.goals import new_goal_record, recovery_prompt
+
+    findings = [f'Issue in paragraph {i}' for i in range(16)]
+    rt = FakeRuntime([call(FINISH, {'summary': 'checked', 'review_findings': findings,
+                                    'open_issues': ['offline']})], tools=ALL_TOOLS, root=tmp_path)
+    res = Team(rt, goal_policy=GoalPolicy(), spec_overrides={'completion': 'finish'}).assign('review')
+    assert res.delivery['verification']['review_findings'] == findings
+    goal = new_goal_record('pm', 'review', 0)
+    goal['segments'].append(res)
+    prompt = recovery_prompt(rt, goal, 't1')
+    assert all(item in res.output and item in prompt for item in findings + ['offline'])
+
+
+def test_nested_review_last_call_keeps_unaccounted_child_finding_numbered(tmp_path):
+    scripts = {
+        'pm': [call('delegate', {'agent': 'qa', 'task': 'review'}),
+               finish_call(open_issues=['R1, R2: deferred'])],
+        'qa': [call('delegate', {'agent': 'dev-1', 'task': 'check'}),
+               call(FINISH, {'summary': 'reviewed', 'review_findings': ['wrong total'],
+                             'open_issues': ['no source access']})],
+        'dev-1': [call(FINISH, {'summary': 'checked', 'review_findings': ['missing citation']})],
+    }
+    rt = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts, root=tmp_path)
+    res = Team(rt, spec_overrides={'completion': 'finish', 'max_steps': 2}).assign('review')
+    handback = tool_replies(res)[0]
+    assert res.ok and 'R1 (qa): wrong total' in handback and 'R2 (qa): (reported by dev-1, not addressed before delivery): missing citation' in handback
+    assert 'no source access' in handback and 'R3 (' not in handback
+
+
+def test_child_finding_a_reviewer_leaves_open_is_still_numbered_for_the_lead(tmp_path):
+    # qa cannot fix dev-1's finding, so it leaves R1 open next to its own finding and a real limit.
+    scripts = {
+        'pm': [call('delegate', {'agent': 'qa', 'task': 'review'}), finish_call(open_issues=['R1, R2: deferred'])],
+        'qa': [call('delegate', {'agent': 'dev-1', 'task': 'check'}),
+               call(FINISH, {'summary': 'checked', 'review_findings': ['D1: broken link'],
+                             'open_issues': ['R1: wrong value, the author must fix it', 'offline only']})],
+        'dev-1': [call(FINISH, {'summary': 'checked', 'review_findings': ['E4: wrong value']})],
+    }
+    rt = FakeRuntime([], tools=ALL_TOOLS, scripts=scripts, root=tmp_path)
+    res = Team(rt, spec_overrides={'completion': 'finish'}).assign('review')
+    handback = tool_replies(res)[0]
+    assert 'R1 (qa): D1: broken link' in handback
+    assert 'R2 (qa): wrong value, the author must fix it' in handback
+    assert 'R3 (' not in handback and '- offline only' in handback
+
+
+def test_tester_may_report_a_failing_test_as_a_finding(tmp_path):
+    from orchestrator.finish import verify_finish
+    from orchestrator.agent import ToolOutcome
+    from orchestrator.progress import TaskProgress
+    progress = TaskProgress()
+    progress.observe(ToolOutcome('run_tests', {}, False, 'runtime_error', '1 failed'))
+
+    def status(**reported):
+        return verify_finish(runtime=FakeRuntime([], tools=ALL_TOOLS, root=tmp_path), agent_id='qa',
+                             progress=progress, summary='tested', artifacts=[], checks=['run_tests'],
+                             **{'open_issues': [], **reported}).status
+
+    assert status(review_findings=['app.py:10 accepts a past date']) == 'verified'
+    assert status() == 'unverified'
+
+
+def test_evaluation_prompt_scopes_reviews_and_keeps_parallel_production():
+    from evaluation.profiles import EXECUTION_PROMPT
+    from evaluation.worker import HARNESS_PROMPT
+
+    prompt = ' '.join((HARNESS_PROMPT + EXECUTION_PROMPT).split())
+    assert 'Parallelize independent production work' in prompt
+    assert 'one focused independent check' in prompt and 'software behavior' in prompt
+    assert 'sums and word counts yourself' in prompt
+    assert 'review_findings' in prompt and 'no review report file unless requested' in prompt

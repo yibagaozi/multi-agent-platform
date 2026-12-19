@@ -389,7 +389,7 @@ team = Team(runtime, members=members, lead="lead",
 | `AgentSpec` | `finalize_steps` | `0` | Positive values enable closing by calls or time, whichever comes first. Closing blocks research, delegation and risky tools. The final turn exposes only `finish` or no tools in text mode. Profiles set `4`. |
 | `AgentSpec` | `context_chars` | `0` | Serialized request character cap for lazy progressive compaction (`0` disables compaction and `read_evidence`). Profiles set `80000` (`standard`) or `24000` (`classroom`). |
 | `AgentSpec` | `defer_cleanup` | `False` | Defers deletion of `.scratch/` and `.validation/` files created in the attempt until after delivery. |
-| `AgentSpec` | `completion` | `"text"` | `"text"` ends on plain assistant text; `"finish"` requires verified `finish(summary, artifacts, checks, open_issues, resolved_issues)`. Profiles set `"finish"`. Every `open_issues` entry a teammate returns from a delegated task is numbered for the delegator (`R1`, `R2`, ...); the delegator's `finish` must name each ID in `resolved_issues` (fixed) or `open_issues` (left open) or it is rejected. An ID counts only at the start of an entry (`R1: ...`, `R1, R2 - ...`). Once no further model call is possible (steps, shared calls or time), unnamed issues are added to the delivery's open issues and summary instead of failing it. A run that ends without naming them (stopped early, or an unverified finish) returns them in `RunResult.outstanding_issues`; the delegator receives them as its own renumbered issues, and the program handoff lists them. |
+| `AgentSpec` | `completion` | `"text"` | `"text"` ends on plain assistant text. Profiles use `"finish"` for verified delivery and review accounting. |
 | `AgentSpec` | `model_retries` | `3` | In-place retries of one model call that failed transiently (Module B marks timeouts, dropped connections, 429 and 5xx with `exc.transient = True`). Retries resend the same request, so they use no extra step or goal call. |
 | `AgentSpec` | `model_retry_wait_s` | `15` | First wait before such a retry; each later wait doubles. No wait starts if it would pass the task deadline or the goal's remaining active time. |
 | `GoalPolicy` | `max_model_calls` | `120` | Logical model calls across the root goal's execution phase (profiles default `160`). |
@@ -402,6 +402,23 @@ team = Team(runtime, members=members, lead="lead",
 | `GoalPolicy` | `recovery_rounds` | `0` | Maximum gap-driven bounded recovery rounds after `OUT_OF_BUDGET` or `stuck` (profiles default `2`; stops early when a recovery round produces no new facts). |
 | `GoalPolicy` | `recovery_calls` | `16` | Model call cap per recovery round (profiles default `20`). |
 | `GoalPolicy` | `recovery_seconds` | `120` | Active seconds per owner-only recovery round. With `finalize_steps` enabled, closing starts at min(60 s, 35%) and the final turn at min(20 s, 15%) of this round left. |
+
+Call `finish` alone with `summary`, `artifacts`, `checks` and `open_issues`. The optional
+`review_findings` and `resolved_issues` fields are arrays of strings.
+
+- List material defects in reviewed work in `review_findings`, most serious first. Give each
+  problem its own entry with the location, defect and proposed fix. Omit the field or use
+  `[]` for a clean review. The verification report and delivery retain these findings.
+- The delegator assigns local IDs (`R1`, `R2`, …) to each teammate's findings. That teammate's
+  `open_issues` remain visible as unnumbered limitations. If a teammate returns no findings,
+  the delegator numbers its `open_issues` for backward compatibility. Nested outstanding
+  issues always receive fresh IDs.
+- Start each `resolved_issues` or `open_issues` entry with the IDs it addresses, e.g.
+  `R1: corrected the total` or `R2, R3: unavailable offline`. Missing IDs cause a retry
+  when possible. On the last attempt the program carries unnamed issues into the summary
+  and open issues. An `open_issues` entry that names an ID from the agent's own teammates is
+  numbered again for its delegator, even next to `review_findings`. An agent that stops early
+  returns unnamed issues in `RunResult.outstanding_issues`.
 
 Removed legacy evaluation keys (`context_mode`, `max_repeat_successes`, `tool_result_chars`,
 `final_response_retries`, `final_response_calls`, and other unknown keys in `spec_overrides` or `goal_policy`)

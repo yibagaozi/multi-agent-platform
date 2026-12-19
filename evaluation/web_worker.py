@@ -35,7 +35,7 @@ def human(agent_id, request):
 def main():
     job = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
     import runtime
-    from runtime.sandbox import remove_containers_on_terminate
+    from runtime.sandbox import ensure_image, remove_containers_on_terminate
     remove_containers_on_terminate()  # ending a session stops this worker with SIGTERM
     from runtime.llm import set_stream_observer
     from .worker import run_scenario
@@ -45,12 +45,11 @@ def main():
     scene = job['scene']
     if job['mode'] == 'live' and runtime.config.LLM_API_KEY:
         for command, message in [(['docker', 'info', '--format', '{{.ServerVersion}}'], 'Docker 未启动'),
-                                 (['docker', 'image', 'inspect', runtime.config.SANDBOX_IMAGE],
-                                  '沙箱镜像不存在，请先执行 docker build -t multi-agent-sandbox -f runtime/Dockerfile .'),
                                  (['docker', 'compose', 'version'], 'Docker Compose 不可用，沙箱需要它启动')]:
             result = subprocess.run(command, capture_output=True, text=True, timeout=15)
             if result.returncode:
                 raise RuntimeError(message)
+        ensure_image()
     if job['mode'] == 'offline':
         from .offline import ScriptedRuntime
         runtime = ScriptedRuntime(runtime, scene.get('offline_responses', {}))

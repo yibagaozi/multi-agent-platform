@@ -170,9 +170,33 @@ def _ensure_container(info: SandboxInfo) -> None:
     _running.add(name)
 
 
+def ensure_image() -> None:
+    """Build the bundled image if it is missing. A custom SANDBOX_IMAGE is never built here.
+
+    Scenario workers may call this at the same time: they build the same Dockerfile to the same
+    tag, so an overlapping build repeats work at worst.
+    """
+    image = config.SANDBOX_IMAGE
+    by_hand = f"docker build -t {image} -f runtime/Dockerfile ."
+    try:
+        found = subprocess.run(["docker", "image", "inspect", image], capture_output=True, text=True, timeout=15)
+        if found.returncode == 0:
+            return
+        if "no such image" not in found.stderr.lower():  # e.g. the daemon is not running
+            raise RuntimeError(f"Docker sandbox unavailable: {found.stderr.strip()}")
+        if image != config.DEFAULT_SANDBOX_IMAGE:
+            raise RuntimeError(f"Sandbox image missing: {image}. Build or pull it first, or unset SANDBOX_IMAGE.")
+        subprocess.run(["docker", "build", "--tag", image, "-"], input=DOCKERFILE.read_text(),
+                       text=True, capture_output=True, check=True, timeout=600)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"Timed out preparing sandbox image {image}. Build it by hand: {by_hand}") from error
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or str(error)).strip()
+        raise RuntimeError(f"Could not build sandbox image {image}: {detail[-1500:]}") from error
+
+
 def _create_container(info: SandboxInfo, name: str) -> None:
-    if subprocess.run(["docker", "image", "inspect", config.SANDBOX_IMAGE], capture_output=True).returncode:
-        _docker("build", "--tag", config.SANDBOX_IMAGE, "-", input=DOCKERFILE.read_text())
+    ensure_image()
     # Running as the host user keeps files the agent creates editable from the host.
     manifest = config.SANDBOX_ROOT / "compose.json"
     project = "multi-agent-platform-" + hashlib.sha1(str(config.SANDBOX_ROOT).encode()).hexdigest()[:8]

@@ -125,6 +125,8 @@ def recovery_prompt(
         unmerged = list(combined.pending_merges)
         if unmerged:
             gaps.append('Unmerged teammate branch(es): ' + ', '.join(unmerged))
+        if ver.get('review_findings'):
+            notes += 'Previous review findings: ' + '; '.join(ver['review_findings']) + '\n'
         open_issues = ver.get('open_issues') or []
         if open_issues:
             gaps.append('Declared open issues: ' + '; '.join(open_issues))
@@ -154,7 +156,7 @@ def recovery_prompt(
         + (f"Additional human instruction: {instruction}\n" if instruction else '')
         + 'This is bounded recovery, not fresh research. Preserve completed files, resolve the gaps above '
           '(merge saved teammate branches, fix failed edits or failing tests), run one focused check, '
-          + ('then call finish(summary, artifacts, checks, open_issues, resolved_issues) (or return a concise final handoff '
+          + ('then call finish with any review_findings (or return a concise final handoff '
              'with exact limitations and saved paths if unable to finish). ' if completion == 'finish' else
              'then reply with a concise final handoff: saved paths, checks run and exact limitations. ')
           + 'Do not delegate, browse, delete, '

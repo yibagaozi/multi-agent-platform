@@ -75,6 +75,7 @@ from .handoff import (
     subtask_handoff,
     sync_workspace,
 )
+from .finish import named_issue_ids
 from .progress import TaskProgress
 from .roles import DEFAULT_TEAM, Role
 from .tracing import TraceCallback, emit
@@ -91,6 +92,13 @@ Listener = Callable[[str, str], None]  # (speaker, text), for showing the conver
 NO_HUMAN = ("No human is available right now. Make a reasonable assumption, say what you "
             "assumed, and continue.")
 NO_RESULT_YET = "No result yet: this call is still in progress."
+# A teammate's own label on an issue ("R1: ...", "[R2a] ...", "R3 (blocker): ..."), dropped before this
+# side numbers the issue. Left alone: ranges ("R1–R5 remain"), versions ("R2.5") and names ("R2 bucket").
+_LOCAL_ISSUE_LABEL = re.compile(
+    r"^(?:[\[(]R\d+[a-z]?[\])](?:\s*[:：、]|\.(?=\s)|\s*[–—-](?=\s))?"
+    r"|R\d+[a-z]?(?:\s*[:：、)]|\.(?=\s)|\s+[–—-](?=\s+(?!R\d))"
+    r"|(?=\s*\((?:blocker|critical|major|high|medium|moderate|should[- ]fix|minor|low|nit|reported by)\b[^()]*\)\s*[:：])))"
+    r"\s*", re.I)
 
 ASK_PM_SCHEMA = {
     "type": "function",
@@ -434,7 +442,9 @@ class Team:
                 handoff = subtask_handoff(agent_id, res, saved)
                 if budget and res.stop_reason in {'empty_final', 'max_steps', 'deadline', 'unverified_finish'}:
                     budget.note_interruption(agent_id)
-                if budget and progress.changed_paths == [] and progress.deleted_paths == []:
+                # The facts header already reports unchanged files for successful read-only tasks.
+                if (budget and progress.changed_paths == [] and progress.deleted_paths == []
+                        and (not res.ok or progress.failed_edits)):
                     handoff += ('\nNo visible deliverable files changed during this assignment. '
                                 'If an edit was required, verify it and implement missing work before delivery.')
                 res = dataclasses.replace(res, output=res.output + handoff)
@@ -678,7 +688,11 @@ class Team:
             headers = [res.progress.header(target) for target, _, res in results if res.progress is not None]
             if headers:
                 parts.insert(0, "\n".join(headers))
+        findings, legacy_issues = [], []
         for target, sub_id, res in results:
+            verification = res.verification or {}
+            review = verification.get('review_findings') or []
+            limits = verification.get('open_issues') or []
             if res.ok:
                 parts.append(f"{target} finished sub-task {sub_id}:\n{res.output}")
             else:
@@ -686,22 +700,30 @@ class Team:
                 if budget:
                     facts = res.progress or TaskProgress()
                     changed = 'unknown' if facts.changed_paths is None else ', '.join(facts.changed_paths) or 'none'
-                    issues = (res.verification or {}).get('open_issues') or []
                     note = (f'{target} ({sub_id}): {res.stop_reason}, changed: {_clip(changed, 160)}, '
                             f'branch saved: {bool(facts.branch_saved)}')
-                    if issues:
-                        note += ', open issues: ' + _clip('; '.join(issues), 160)
+                    if limits:
+                        note += ', open issues: ' + _clip('; '.join(limits), 160)
                     if facts.unresolved_failed_edit_paths:
                         note += ', failed edits: ' + _clip(', '.join(facts.unresolved_failed_edit_paths), 100)
                     with self._lock:
                         record = self._goal_records.get(ctx.task_id.split('.')[0])
                         if record is not None:
                             record['interrupted_subtasks'].append(note)
-        # A teammate's open issues, plus anything its own teammates reported that it never named
-        # (it stopped early, or finished without accounting for them), become this agent's issues,
-        # renumbered here: a child's R1 is a different issue from this agent's R1.
-        reported = [(target, sub_id, text) for target, sub_id, res in results
-                    for text in (res.verification or {}).get('open_issues') or []]
+            if review:
+                findings.extend((target, sub_id, text) for text in review)
+                # An open issue naming an ID its own teammate reported is a finding passed up, not a limit.
+                below = {item['id'] for item in self._issues(sub_id)}
+                findings.extend((target, sub_id, text) for text in limits if named_issue_ids([text]) & below)
+                limits = [text for text in limits if not named_issue_ids([text]) & below]
+                if limits:
+                    parts.append(f"{target} — limits they noted (no accounting needed):\n"
+                                 + "\n".join(f"- {text}" for text in limits))
+            else:
+                legacy_issues.extend((target, sub_id, text) for text in limits)
+        # Number findings first for the bounded closing reminder. Never drop a nested
+        # teammate's unaddressed issues, even if its delegator also returned findings.
+        reported = findings + legacy_issues
         reported += [(f"{item['from']} via {target}", sub_id, item['text'])
                      for target, sub_id, res in results for item in res.outstanding_issues]
         if reported:
@@ -709,11 +731,13 @@ class Team:
                 issues = self._reported_issues.setdefault(ctx.task_id, [])
                 added = []
                 for source, sub_id, text in reported:
+                    text = _LOCAL_ISSUE_LABEL.sub('', text) or text
                     added.append({'id': f'R{len(issues) + 1}', 'from': source, 'subtask': sub_id, 'text': text})
                     issues.append(added[-1])
             lines = "\n".join(f"- {item['id']} ({item['from']}): {_clip(item['text'], 400)}" for item in added)
             parts.append("Issues your teammates reported back:\n" + lines + "\nBefore you deliver, fix each one "
-                         "or decide to leave it open, giving reported problems priority over new work. In finish, "
+                         "or decide to leave it open. Use targeted edits rather than rewriting a reviewed file, "
+                         "and add no fact, number or superlative that your sources do not support. In finish, "
                          "account for every ID: fixed ones in resolved_issues (\"R1: what you changed\"), the rest "
                          "in open_issues (\"R2: why it stays open\").")
         if waiting and waiting.answered:  # said in a side run, so this run has not seen it yet
@@ -819,8 +843,8 @@ def _delegate_schema(targets: list[tuple[str, Role]]) -> dict:
                 "Their work is saved to their own branches; nobody needs to sync or submit. "
                 "You wait for the slowest one, so hand out the work as soon as the plan is clear "
                 "instead of doing it yourself first, put every piece that can run at once in one "
-                "call, and keep each task to what the goal needs. Work that needs another task's "
-                "result, such as testing code that is still being written, goes in a later call."
+                "call, and keep each task to what the goal needs. Checking work that is still being "
+                "done goes in a later call, to one teammate, naming what to check."
             ),
             "parameters": {
                 "type": "object",
