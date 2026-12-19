@@ -1,0 +1,18 @@
+{
+  "run_id": "run-a55ef3a0cabf4cc5",
+  "started_at": "2026-12-19T04:15:49.627585+00:00",
+  "mode": "live",
+  "human": "file",
+  "memory": "on",
+  "sandbox": "docker",
+  "judge": "on",
+  "consolidate": "on",
+  "profile": "standard",
+  "network": "off",
+  "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/map-stage2/.evaluation/finaltest-0506-1797653746/work",
+  "scenario_ids": [
+    "05_portfolio_adjustment",
+    "06_retirement_withdrawals"
+  ],
+  "finished_at": "2026-12-19T04:25:55.820762+00:00"
+}
