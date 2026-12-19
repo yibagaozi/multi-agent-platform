@@ -1,0 +1,19 @@
+{
+  "run_id": "run-f5a250dc918f4063",
+  "started_at": "2026-12-19T11:30:23.637005+00:00",
+  "mode": "live",
+  "human": "unattended",
+  "memory": "on",
+  "sandbox": "docker",
+  "judge": "on",
+  "consolidate": "on",
+  "profile": "standard",
+  "network": "scenario-config",
+  "workspace_root": "/Users/yiyang/PycharmProjects/PythonProject2/map-stage2/.evaluation/midtest-omissions-1797679823/work",
+  "scenario_ids": [
+    "scenario_1_software_engineering",
+    "scenario_2_newsroom",
+    "scenario_3_securities_fund"
+  ],
+  "finished_at": "2026-12-19T11:48:04.074040+00:00"
+}
