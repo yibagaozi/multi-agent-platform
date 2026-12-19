@@ -44,6 +44,7 @@
 | [20261218-1648-finaltest-integrated](20261218-1648-finaltest-integrated/) | 最终测试集 | 10 | 10 | 7 | 1 | 2 | 0 | 自定义四人团队模板；2 题评审出错（评审输出被截断）；Sonnet 5.5 扮演提问人 |
 | [20261218-1648-finaltest-integrated-rejudged](20261218-1648-finaltest-integrated-rejudged/) | 最终测试集 | 10 | 10 | 9 | 1 | 0 | 0 | 同一次运行，只重新评审出错的部分，任务没有重跑；Sonnet 5.5 扮演提问人 |
 | [20261218-1740-final05-issues](20261218-1740-final05-issues/) | 最终测试集 | 1 | 1 | 1 | 0 | 0 | 0 | 只跑 05 题，验证"复核问题逐条交代"；Sonnet 5.5 扮演提问人 |
-| [20261218-1910-midtest-latest](20261218-1910-midtest-latest/) | midtest | 3 | 6 | 4 | 2 | 0 | 0 | 最新代码 `1970ced` |
+| [20261218-1910-midtest-latest](20261218-1910-midtest-latest/) | midtest | 3 | 6 | 4 | 2 | 0 | 0 | 代码 `1970ced` |
+| [20261219-0318-midtest-findings](20261219-0318-midtest-findings/) | midtest | 3 | 6 | 5 | 1 | 0 | 0 | 代码 `837efa5`，复核发现单独上报；另有 1 个子任务评审出错 |
 
-离线单元测试（代码版本 `1970ced`，2026-12-19）：551 通过，3 跳过。
+离线单元测试（代码版本 `933a9ec`，2026-12-19）：590 通过，3 跳过。
