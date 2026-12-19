@@ -11,6 +11,19 @@ OWNER_FINAL_S = 20
 DELEGATE_FINAL_S = 30
 MIN_REVIEW_S = 45  # a shorter review is refused
 REVIEW_RESERVE_S = 150  # left to the lead for fixing and delivering
+PENDING_REVIEW_S = 120
+MIN_WORK_S = 120
+
+
+@dataclass(frozen=True)
+class WorkWindow:
+    """A cutoff on the goal clock, shared by a production batch and its descendants."""
+    goal: 'GoalBudget'
+    duration: float
+    reserve: float
+
+    def seconds_left(self):
+        return max(0, self.goal.seconds_left() - self.reserve)
 
 
 @dataclass(frozen=True)
@@ -54,6 +67,7 @@ class GoalBudget:
         self.calls = self.web_calls = self.subtasks = 0
         self.targets, self.assignments = {}, {}
         self.interrupted = set()
+        self.review_started = False
         self.paused_at, self.paused = None, 0.0
         self.phase, self.recoveries, self.recovery_used = 'execution', 0, 0
         self.base_calls, self.recovery_started = 0, 0.0
@@ -87,7 +101,14 @@ class GoalBudget:
                 return max(0.0, self.policy.recovery_seconds - (self._elapsed() - self.recovery_started))
             return max(0.0, self.policy.active_seconds - self._elapsed())
 
-    def closing_state(self, owner_run):
+    def work_window(self):
+        with self.lock:
+            left = self.seconds_left()
+            reserve = REVIEW_RESERVE_S + (0 if self.review_started else PENDING_REVIEW_S)
+            duration = min(left, max(MIN_WORK_S, left - reserve))
+            return WorkWindow(self, duration, left - duration)
+
+    def closing_state(self, owner_run, work=None):
         """Closing and final-only windows for the current phase, including short goals."""
         with self.lock:
             left = self.seconds_left()
@@ -95,6 +116,8 @@ class GoalBudget:
                 duration = self.policy.recovery_seconds
                 return left <= min(CLOSING_S, .35 * duration), left <= min(OWNER_FINAL_S, .15 * duration)
             duration = self.policy.active_seconds
+            if work:
+                left, duration = work.seconds_left(), work.duration
             final = OWNER_FINAL_S if owner_run else DELEGATE_FINAL_S
             return left <= min(CLOSING_S, .2 * duration), left <= min(final, .1 * duration)
 
@@ -102,7 +125,7 @@ class GoalBudget:
         with self.lock:
             return max(0, self.policy.recovery_calls - self.recovery_used) if self.phase == 'recovery' else max(0, self.policy.max_model_calls - self.base_calls)
 
-    def take_call(self, owner_run=False):
+    def take_call(self, owner_run=False, *, review=False):
         with self.lock:
             if self.seconds_left() <= 0:
                 return 'goal_deadline'
@@ -111,6 +134,7 @@ class GoalBudget:
             floor = 0 if owner_run else self.policy.reserve_calls
             if self.remaining() <= floor:
                 return 'goal_budget'
+            self.review_started |= review
             self.calls += 1
             if self.phase == 'recovery':
                 self.recovery_used += 1

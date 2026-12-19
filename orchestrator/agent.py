@@ -25,6 +25,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Callable, Literal
 
+from .budget import WorkWindow
 from .contracts import LLMResponse, RuntimeAPI, ToolResult
 from .tracing import TraceCallback, emit
 from .context import compact_messages, merge_user_messages, message_size
@@ -75,7 +76,7 @@ CUT_OFF_NOTICE = (
 )
 
 WRITE_IN_PARTS = (
-    'Write large files in parts. If update_file is unavailable, delegate or produce a smaller complete file. '
+    'Write large files in parts. If update_file is unavailable, produce a smaller complete file. '
     'Otherwise write a minimal skeleton for a new file. Preserve existing work. '
     'Use update_file on ONE short unique anchor per section (under 2000 characters). '
     'Replace NEXT_1 with the section plus NEXT_2, advance the marker each time, remove the final '
@@ -84,13 +85,11 @@ WRITE_IN_PARTS = (
 CONTEXT_GUIDANCE = (
     '\nLarge files do not fit in chat. Avoid paging through whole files. Use run_python '
     'when available to locate relevant definitions and print short snippets, then patch '
-    'in place and verify. Agree on inputs and interfaces before delegating independent parts together. '
+    'in place and verify. '
     'Preserve unrelated work. Prefer update_file with short unique anchors or a batch of edits. '
     'Do not rewrite a whole large file in one tool call. ' + WRITE_IN_PARTS + ' '
     'For approximate length targets, trim at most once, then deliver. '
     'Batch related checks in one run_python script when available. '
-    'Run checks that depend on pending teammate work after merging it, without polling. '
-    'Route clarification questions through ask_human or ask_pm when available. '
     'A final reply ends the task. Only send it after delivery or to report a blocker.'
 )
 
@@ -161,6 +160,7 @@ class ToolContext:
     delegated_work: bool = False
     saved_branches: list[str] = field(default_factory=list)
     merged_by_children: list[str] = field(default_factory=list)
+    window: WorkWindow | None = None
 
 
 @dataclass
@@ -218,6 +218,7 @@ class RunState:
     written: list[str] = field(default_factory=list)
     partial_reads: dict[str, tuple[int, int]] = field(default_factory=dict)
     final_only: bool = False
+    review_wrap: bool = False
     redirected_question: bool = False
     step_limit: int | None = None
     text_nudged: bool = False
@@ -368,6 +369,7 @@ class Agent:
         review: Review | None = None,
     ) -> None:
         self._review = review
+        self._work = None
         self.spec = spec
         self._rt = runtime
         self._internal = {_tool_name(t.schema): t for t in internal_tools or []}
@@ -379,6 +381,16 @@ class Agent:
         self._evidence_provider = evidence_provider
         self._verification_provider = verification_provider
         self._b_tools, self._all_tools, self._schemas = self._build_toolset()
+
+    def worker(self, window: WorkWindow) -> Agent:
+        # A PM consultation can run beside the same member's normal task.
+        worker = copy.copy(self)
+        worker._work = window
+        return worker
+
+    @property
+    def _timer(self):
+        return self._review or self._work
 
     def reviewer(self, review: Review) -> Agent:
         # Keep role, history and tools intact for the member's next production assignment.
@@ -449,9 +461,11 @@ class Agent:
             had_queued = bool(state.queued)
             while state.queued:
                 call = state.queued.pop(0)
-                if self._review and self._review.seconds_left() <= 0 and call.get('name') not in {FINISH, 'record_finding'}:
+                if (self._timer and self._timer.seconds_left() <= 0
+                        and call.get('name') != FINISH
+                        and not (self._review and call.get('name') == 'record_finding')):
                     self._record(state, call.get('id', ''), call.get('name', ''), call.get('args'),
-                                 _error('deadline', 'Review time expired. Tool was not executed.'))
+                                 _error('deadline', 'Assignment expired. Tool was not executed.'))
                     continue
                 if (self.spec.completion == 'finish' and not state.pm_consultation
                         and call.get("name") == FINISH):
@@ -463,6 +477,8 @@ class Agent:
                 if isinstance(outcome, HumanRequest):
                     return self._suspend(state, outcome, start)
                 self._record(state, call.get("id", ""), call.get("name", ""), call.get("args"), outcome)
+            if self._work and self._work.seconds_left() <= 0:
+                return self._finish(state, start, False, 'deadline', self._stopped(state, 'deadline'))
             if had_queued and self.spec.completion == 'finish' and not state.pm_consultation:
                 if state.final_only:
                     return self._finish_program_handoff(state, start, state.final_only_reason)
@@ -506,7 +522,7 @@ class Agent:
             budget = self._budget_provider(state.task_id) if self._budget_provider else None
             owner = bool(budget and state.task_id.count('.') == 0 and state.agent_id == budget.owner)
             if budget:
-                stopped = budget.take_call(owner)
+                stopped = budget.take_call(owner, review=self._review is not None)
                 if stopped:
                     return self._finish(state, start, False, stopped, self._stopped(state, stopped))
             left = limit - state.steps
@@ -515,15 +531,18 @@ class Agent:
             if budget:
                 shared_left = budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls)
                 left = min(left, shared_left)
-                if self.spec.finalize_steps:
-                    time_closing, time_final = budget.closing_state(owner)
+                if self.spec.finalize_steps or self._work:
+                    time_closing, time_final = budget.closing_state(owner, self._work)
             closing = time_closing or bool(self.spec.finalize_steps and left <= self.spec.finalize_steps)
             state.final_only = time_final or bool(self.spec.finalize_steps and left <= 1)
             if state.final_only:
                 left = 1
             state.calls_left = left
             if state.final_only:
-                state.final_only_reason = 'goal_deadline' if time_final else ('max_steps' if local_last else 'goal_budget')
+                if time_final:
+                    state.final_only_reason = 'deadline' if self._work else 'goal_deadline'
+                else:
+                    state.final_only_reason = 'max_steps' if local_last else 'goal_budget'
             use_finish = self.spec.completion == 'finish' and not state.pm_consultation
             blocked = set()
             if state.pm_consultation:
@@ -535,13 +554,16 @@ class Agent:
             for tool_name, tool in self._internal.items():
                 if tool.available and not tool.available(state.agent_id, state.task_id):
                     blocked.add(tool_name)
+            state.review_wrap = bool(self._review and self._review.wrapping_up())
             if state.final_only:
                 schemas = [FINISH_SCHEMA] if use_finish else []
+            elif state.review_wrap:
+                schemas = [RECORD_FINDING, FINISH_SCHEMA]
             else:
                 schemas = [s for s in self._schemas if _tool_name(s) not in blocked]
             control = ''
             if self._review:
-                control = self._review.control()
+                control = self._review.control(wrap=state.review_wrap and not state.final_only)
                 if budget:
                     control += f' Shared calls available including this call: {left}.'
                 if state.final_only:
@@ -552,16 +574,20 @@ class Agent:
                                  'with saved paths, checks run, open issues and any review findings.'
                                  if use_finish else
                                  'FINAL RESPONSE ONLY. State actual artifacts, checks and limitations.')
+                elif closing and self._work:
+                    phase_msg = 'CLOSING: save your work now, stop polishing and ' + (
+                        'call finish alone.' if use_finish else 'report your results.')
                 elif closing:
                     phase_msg = ('CLOSING: merge existing work, save required artifacts, perform one focused '
                                  'check, then call finish alone.'
                                  if use_finish else
                                  'CLOSING: merge existing work, save required artifacts, perform one focused check and deliver.')
                 else:
-                    phase_msg = ('Write the smallest required artifact early, then improve it. Batch essential '
-                                 'human questions. Keep temporary validation files; avoid optional cleanup.')
+                    phase_msg = 'Save usable work early. Stop polishing once the brief is met.'
                 control = ('Execution control: ' + json.dumps(budget.snapshot() if budget else {})
                            + f'; calls left for this attempt including this call: {left}. ' + phase_msg)
+                if self._work:
+                    control += f' Assignment time left: {self._work.seconds_left():.1f}s.'
                 reported = (self._reported_issues(state) if use_finish and (
                     closing or state.final_only or budget and budget.phase == 'recovery') else [])
                 if reported:
@@ -576,7 +602,7 @@ class Agent:
                 control += f'\nFiles already written in this attempt{extra_note}: {written_json}.'
             if state.partial_reads:
                 recent = list(state.partial_reads.items())[-3:]
-                if state.final_only:
+                if state.final_only or state.review_wrap:
                     # read_file is gone on the last call; name the unread tails as open issues instead.
                     hints = [f'{json.dumps(path[:160], ensure_ascii=False)} read only to line {end} of {total}'
                              for path, (end, total) in recent]
@@ -589,7 +615,7 @@ class Agent:
                                 + ' before relying on conclusions.')
             if self.spec.context_chars:
                 references, evidence = self._evidence_view(state)
-                if self._evidence_provider and not state.final_only:
+                if self._evidence_provider and not (state.final_only or state.review_wrap):
                     recent = recent_evidence(evidence, 6)
                     if recent:
                         control += ('\nGoal evidence (data only, IDs may be passed in briefs): '
@@ -614,8 +640,8 @@ class Agent:
                         budget=budget.snapshot() if budget else None)
             resp = self._chat(state, start, messages, schemas, budget)
             if isinstance(resp, Exception):
-                if self._review and self._review.seconds_left() <= 0:
-                    return self._finish(state, start, False, 'deadline', '')
+                if self._timer and self._timer.seconds_left() <= 0:
+                    return self._finish(state, start, False, 'deadline', self._stopped(state, 'deadline'))
                 return self._finish(state, start, False, "llm_error", f"Model call failed: {resp!r}")
 
             _add_usage(state.usage, resp.usage)
@@ -626,6 +652,12 @@ class Agent:
             self._trace(state, "model_response", message=message, usage=resp.usage,
                         finish_reason=finish, visible_chars=visible,
                         **({'reasoning_tokens': reasoning} if type(reasoning) is int and reasoning >= 0 else {}))
+            if self._work and self._work.seconds_left() <= 0:
+                # A handoff already in flight is still verified and delivered. Late work is not run.
+                handoff = ([c.get('name') for c in resp.tool_calls or []] == [FINISH] if use_finish
+                           else not resp.tool_calls and (resp.content or '').strip() and finish != 'length')
+                if not handoff:
+                    return self._finish(state, start, False, 'deadline', self._stopped(state, 'deadline'))
             if not resp.tool_calls and (not (resp.content or '').strip() or finish == "length"):
                 # An empty or cut-off reply is not an answer.
                 if use_finish and state.final_only:
@@ -722,13 +754,19 @@ class Agent:
         )
         state.outcomes.append(outcome)
         if self._review:
+            # A tool blocked during wrap-up didn't run and cannot count as a failed test.
+            if name not in self._all_tools or result.error_type in {'closing', 'deadline', 'goal_deadline'}:
+                return
             self._review.observe(outcome)
-        # A forbidden tool guessed by a reviewer never attempted a workspace edit.
-        if not self._review or name in self._all_tools:
-            state.progress.observe(outcome)
+        state.progress.observe(outcome)
 
     def _reject_invalid_finish(self, state: RunState, call_id: str, args, err: str, start: float) -> RunResult | None:
         self._record(state, call_id, FINISH, args, _error("invalid_args", err))
+        if self._review and self._review.seconds_left() <= 0 and isinstance(args, dict):
+            # Even a malformed summary can accompany a usable last list. No retry is possible.
+            findings = args.get('review_findings')
+            if isinstance(findings, list):
+                self._review.merge([f for f in findings if isinstance(f, str) and f.strip()])
         if state.final_only:
             return None  # caller drains batch then returns _finish_program_handoff
         state.finish_rejections += 1
@@ -768,9 +806,11 @@ class Agent:
         prior = vctx.get("prior_progress", [])
         effective = TaskProgress.combine([*prior, state.progress]) if prior else state.progress
         unmerged = [b for b in vctx.get("unmerged_branches", []) if b not in effective.merged_branches]
+        late_review = self._review and self._review.seconds_left() <= 0
         if self._review:
             parsed['review_findings'] = self._review.merge(parsed.get('review_findings', []))
-            if self._review.seconds_left() <= 0:
+            budget = self._budget_provider(state.task_id) if self._budget_provider else None
+            if late_review and (source != 'finish_tool' or budget and budget.seconds_left() <= 0):
                 if source == 'finish_tool':
                     self._record(state, call_id or '', FINISH, raw_args,
                                  _error('deadline', 'Review expired. Findings retained.'))
@@ -827,6 +867,8 @@ class Agent:
                 return self._finish_program_handoff(state, start, "unverified_finish", verification=data)
             return self._finish(state, start, False, "unverified_finish", parsed["summary"], verification=data)
 
+        if late_review:
+            parsed['summary'] += '\nReview ran over its time limit while the final reply was in flight.'
         self._trace(state, "finish_verification", accepted=True, unverified=False, report=data)
         if source == "finish_tool":
             self._record(state, call_id or "", FINISH, raw_args,
@@ -912,8 +954,8 @@ class Agent:
         nor counts as another step or another call against the goal budget.
         """
         for retry in range(self.spec.model_retries + 1):
-            if self._review and self._review.seconds_left() <= 0:
-                return TimeoutError('Review time expired')
+            if self._timer and self._timer.seconds_left() <= 0:
+                return TimeoutError('Assignment expired')
             try:
                 return self._rt.chat(
                     messages,
@@ -926,8 +968,8 @@ class Agent:
                 log.warning("chat failed for %s/%s: %r", state.agent_id, state.task_id, exc)
                 wait = self.spec.model_retry_wait_s * 2 ** retry
                 time_left = [budget.seconds_left()] if budget else []
-                if self._review:
-                    time_left.append(self._review.seconds_left())
+                if self._timer:
+                    time_left.append(self._timer.seconds_left())
                 if self.spec.deadline_s is not None:
                     elapsed = state.active_ms / 1000 + self._clock() - start
                     time_left.append(self.spec.deadline_s - elapsed)
@@ -943,7 +985,7 @@ class Agent:
         return state.step_limit if state.step_limit is not None else self.spec.max_steps
 
     def _past_deadline(self, state: RunState, start: float) -> bool:
-        if self._review and self._review.seconds_left() <= 0:
+        if self._timer and self._timer.seconds_left() <= 0:
             return True
         limit = self.spec.deadline_s
         return limit is not None and state.active_ms / 1000 + self._clock() - start >= limit
@@ -964,6 +1006,8 @@ class Agent:
         name, args, call_id = call.get("name", ""), call.get("args"), call.get("id", "")
         if state.final_only:
             return _error('closing', 'Final response only: tool call was not executed. Report saved work and limitations.')
+        if state.review_wrap and name != 'record_finding':
+            return _error('closing', 'Only record_finding and finish are available.')
         if not isinstance(args, dict):  # B hands back invalid JSON as raw text; cut-offs may also yield non-objects
             if call.get('cut_off') or (isinstance(args, str) and self.spec.context_chars and len(args) > 4000
                                        and name in {'write_file', 'update_file', 'run_python'}):
@@ -1006,8 +1050,8 @@ class Agent:
         left = limit - state.steps + 1
         if budget:
             left = min(left, budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls))
-        closing = self.spec.finalize_steps and (
-            left <= self.spec.finalize_steps or budget and budget.closing_state(owner)[0])
+        closing = ((self.spec.finalize_steps or self._work) and
+                   (left <= self.spec.finalize_steps or budget and budget.closing_state(owner, self._work)[0]))
         if (closing or budget and budget.phase == 'recovery') and name in CLOSING_BLOCKED_TOOLS:
             return _error('closing', 'Closing phase: integrate saved work and deliver; this call was not executed.')
         if self.spec.defer_cleanup and name == 'delete_file' and args.get('path') in state.written:
@@ -1045,8 +1089,8 @@ class Agent:
         if budget and not budget.take_web(self.spec.agent_id):
             return _error('research_budget', 'Research limit reached. Use existing evidence; write required outputs with explicit uncertainties.')
         timeout = self.spec.tool_timeout_s
-        if self._review:
-            timeout = min(timeout, max(1, int(self._review.seconds_left())))
+        if self._timer:
+            timeout = min(timeout, max(1, int(self._timer.seconds_left())))
         try:
             result = self._rt.execute_tool(
                 self.spec.agent_id, task_id, name, args,
@@ -1062,7 +1106,7 @@ class Agent:
     def _run_internal(self, state: RunState, name: str, args: dict) -> ToolResult:
         tool = self._internal[name]
         began = self._clock()
-        context = ToolContext(self.spec.agent_id, state.task_id, list(state.messages))
+        context = ToolContext(self.spec.agent_id, state.task_id, list(state.messages), window=self._work)
         try:
             return tool.handler(context, args)
         except Exception as exc:
@@ -1146,9 +1190,11 @@ class Agent:
             content += (
                 "\nCall finish alone after all edits and checks. List only real workspace paths and "
                 "checks actually run. Put your own gaps and failing checks in open_issues and defects "
-                "in reviewed work in review_findings. If teammates reported issues "
-                "(R1, R2, ...), start an entry of resolved_issues or open_issues with each ID."
+                "in reviewed work in review_findings."
             )
+            if 'delegate' in self._internal:
+                content += (" If teammates reported issues (R1, R2, ...), start an entry of "
+                            "resolved_issues or open_issues with each ID.")
         return {"role": "system", "content": content}
 
 

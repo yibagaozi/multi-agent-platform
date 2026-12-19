@@ -66,7 +66,8 @@ def _match_error(text, old, expected, actual):
 def update_file(ctx: Context, path: str, old: str = _MISSING, new: str = _MISSING,
                 count: int = _MISSING, edits: list[dict] = _MISSING) -> str:
     """Replace old with new, or pass edits=[{old,new,count?},...]. Each must match exactly
-    count times (default 1, non-overlapping). Later edits see earlier replacements. All or nothing."""
+    count times (default 1, non-overlapping). Later edits see earlier replacements. Skip identical
+    pairs in batches. All real edits must succeed and the file must change."""
     if edits is _MISSING:
         edits = [{"old": old, "new": new, "count": 1 if count is _MISSING else count}]
     elif any(v is not _MISSING for v in (old, new, count)) or not isinstance(edits, list) or not edits:
@@ -80,24 +81,28 @@ def update_file(ctx: Context, path: str, old: str = _MISSING, new: str = _MISSIN
     if crlf:
         original = original.replace("\r\n", "\n")
     text = original
-    errors = []
+    errors, skipped = [], []
     for index, edit in enumerate(edits, 1):
         if not isinstance(edit, dict) or edit.keys() - {"old", "new", "count"}:
             errors.append(f"Edit {index}: expected {{old, new, count?}}")
             continue
         old, new, count = edit.get("old"), edit.get("new"), edit.get("count", 1)
-        if crlf and isinstance(old, str) and isinstance(new, str):
+        if isinstance(old, str) and isinstance(new, str):
             old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
-        if not isinstance(old, str) or not old or not isinstance(new, str) or old == new:
-            errors.append(f"Edit {index}: require non-empty old and a different new string")
+        if not isinstance(old, str) or not old or not isinstance(new, str):
+            errors.append(f"Edit {index}: require non-empty old and a new string")
         elif type(count) is not int or count < 1:
             errors.append(f"Edit {index}: count must be a positive integer")
+        elif old == new:
+            skipped.append(f"Edit {index} skipped: old and new are identical")
         elif (actual := text.count(old)) != count:
             errors.append(f"Edit {index}: " + _match_error(text, old, count, actual))
         else:
             text = text.replace(old, new)
     if errors:
         raise ToolError("invalid_args", "File unchanged.\n" + "\n".join(errors))
+    if len(skipped) == len(edits):
+        raise ToolError("invalid_args", "All edits have identical old and new text; file unchanged.")
     if text == original:
         raise ToolError("invalid_args", "Edits cancel out; file unchanged.")
 
@@ -109,7 +114,7 @@ def update_file(ctx: Context, path: str, old: str = _MISSING, new: str = _MISSIN
         staged.replace(target)
     finally:
         staged.unlink(missing_ok=True)
-    return f"Wrote {path}"
+    return "\n".join([f"Wrote {path}", *skipped])
 
 
 @tool(critical=True)

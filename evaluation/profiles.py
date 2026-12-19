@@ -2,19 +2,43 @@
 import copy
 from orchestrator.budget import GoalPolicy
 
-EXECUTION_PROMPT = '''
-Use the displayed budget. Save usable required outputs (including HTML) before optional research,
-decoration or polishing. Claim only existing files. Batch questions in one ask_human call.
+SHARED_PROMPT = """
+Respect the goal and displayed budget. Allow flexibility for approximate lengths. For hard caps count
+all words except tables, including notes and assumptions, and stay 10% under. Never invent sources.
 Keep temporary checks in .validation/ or .scratch/ until delivery. Defer optional cleanup.
-Parallelize independent production work. Agree on assumptions, data, units and formats, then
-assign separate files or sections together in ONE delegate call. Merge before kind="review".
+Report only real files and checks performed. Disclose material failures.
+"""
+
+DELEGATION_PROMPT = """
+Parallelize independent production work. Fix shared assumptions, data, units and file formats first.
+Assign separate files or sections to several teammates in ONE delegate call with self-contained
+briefs. Then merge work branches with git_merge(branch="agent-id"). Account for findings by ID.
 After fixes, search all delivered files for the claim, including headlines, summaries and tables.
-Only resolve fully corrected findings. Leave partial fixes open. Call `finish` alone with saved
-paths, actual checks, open_issues and review_findings. Account for each teammate issue by ID.
-Keep `summary` concise: lead with the outcome, list at most three main deliverables, then one
-short check/limitation note. Use Markdown bold and short bullets. Put detailed analysis in the
-deliverable files. Never claim unrun checks or omit material failed checks.
-'''
+Leave partial fixes open.
+"""
+
+LEAD_PROMPT = """
+Ask once about consequential open points via ask_human (numbered with defaults). Plan the minimum
+outputs. Split work when possible. One small deliverable may stay with you. Save usable files
+(including HTML) before optional research or polishing. Check sums and word counts yourself.
+For calculations, hard limits, factual claims or software, you must delegate one focused independent
+check after integration (kind: "review"), even if you wrote it all yourself. Name files and checks.
+The program supplies the request and requester's answers. Address findings, run a quick end-to-end
+check, then git_submit and git_publish to main. Summarize the outcome, up to three deliverables and
+one check or limitation in short Markdown bullets. Keep detailed analysis in the files.
+"""
+
+TEAMMATE_PROMPT = """
+Produce your assigned work once. Save a usable version early, check it once and stop polishing
+when the brief is met. The lead arranges the independent check. Do not report its absence.
+List only limits of your own work in open_issues.
+"""
+
+
+def execution_prompt(*, lead, can_delegate):
+    delegation = DELEGATION_PROMPT if lead or can_delegate else ''
+    return SHARED_PROMPT + delegation + (LEAD_PROMPT if lead else TEAMMATE_PROMPT)
+
 
 _LEGACY_SPEC_KEYS = frozenset({
     'final_response_retries', 'context_mode', 'max_repeat_successes', 'tool_result_chars',

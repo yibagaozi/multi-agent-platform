@@ -129,21 +129,28 @@ def test_timed_review_beside_work_keeps_findings_and_shared_budget(tmp_path, mon
             clock.t += effective * .75
         return ok('data')
 
-    def probe(args):
-        clock.t = effective
-        return ok('checked')
-
     rt, team = setup_team(tmp_path, {
         'pm': [delegate({'agent': 'dev-2', 'task': 'produce'}), finish(open_issues=['R1: pending'])],
         'dev-1': [call('read_file', {'path': 'report.md'}), call('record_finding', {'finding': 'wrong figure'}),
                   call('run_python', {'code': 'print(1)'}), finish()],
         'dev-2': [call('read_file', {'path': 'input'}), finish()],
-    }, results={'read_file': read, 'run_python': probe}, max_steps=2,
+    }, results={'read_file': read}, max_steps=2,
        policy=GoalPolicy(active_seconds=duration, review_seconds=cap))
+    chat = rt.chat
+
+    def slow_reply(*args, **kwargs):
+        reply = chat(*args, **kwargs)
+        if kwargs['agent_id'] == 'dev-1' and len(reviews(rt)) == 3:
+            clock.t = effective
+        return reply
+
+    monkeypatch.setattr(rt, 'chat', slow_reply)
     res = team.assign('goal')
     text = handback(res)
     assert res.ok and 'Review stopped early (deadline)' in text and 'R1 (dev-1): wrong figure' in text
-    assert 'read_file report.md (ok)' in text and 'run_python (ok)' in text and 'unknown' in text
+    assert 'read_file report.md (ok)' in text and 'run_python (ok)' not in text and 'unknown' in text
+    assert {t['function']['name'] for t in reviews(rt)[1]['tools']} == {'finish', 'record_finding'}
+    assert 'Only record_finding and finish' in str(reviews(rt)[1]['messages'])
     assert 'dev-2 finished' in text and 'git_merge(branch="dev-2")' in text
     assert 'git_merge(branch="dev-1")' not in text
     assert 'one third' in str(reviews(rt)[1]['messages']) and len(reviews(rt)) == 3
@@ -302,3 +309,82 @@ def test_review_limit_does_not_reach_later_work(tmp_path, monkeypatch):
         'dev-1': [finish(), *(call('read_file', {'path': f'f{i}'}) for i in range(3)), finish()],
     }, policy=GoalPolicy(), results={'read_file': slow})
     assert team.assign('goal').ok and len(reviews(rt)) == 5  # 300 s of work, past the 180 s review cap
+
+
+@pytest.mark.parametrize('cap,wrap', [(60, 25), (120, 30), (180, 45), (240, 45)])
+def test_review_wrap_limits_schema_and_dispatch(tmp_path, monkeypatch, cap, wrap):
+    clock = FakeClock()
+    monkeypatch.setattr('orchestrator.team.GoalBudget', lambda p, a: GoalBudget(p, a, clock))
+
+    def probe(args):
+        clock.t += args['elapsed']
+        return ok()
+
+    rt, team = setup_team(tmp_path, {
+        'pm': [delegate(), finish(open_issues=['R1: still open'])],
+        'dev-1': [call('run_python', {'elapsed': cap - wrap - 1}), call('run_python', {'elapsed': 1}),
+                  call('run_tests', {'path': 'extra'}), call('record_finding', {'finding': 'invalid date'}),
+                  finish()],
+    }, policy=GoalPolicy(review_seconds=cap), results={'run_python': probe}, context_chars=8000)
+    result = team.assign('goal')
+    turns = reviews(rt)
+    assert result.ok and 'R1 (dev-1): invalid date' in handback(result)
+    assert 'run_python' in str(turns[1]['tools'])
+    for turn in turns[2:]:
+        assert {t['function']['name'] for t in turn['tools']} == {'record_finding', 'finish'}
+        assert 'Only record_finding and finish' in turn['messages'][-1]['content']
+    assert not any(name == 'run_tests' for name, _, _ in rt.tool_calls)
+    assert 'dev-1 finished' in handback(result)
+
+
+@pytest.mark.parametrize('fields,reason', [
+    ({}, None), ({'artifacts': ['missing.md']}, 'unverified_finish'), ({'summary': ''}, 'deadline'),
+])
+def test_late_review_finish_is_verified_without_another_call(tmp_path, monkeypatch, fields, reason):
+    clock = FakeClock()
+    monkeypatch.setattr('orchestrator.team.GoalBudget', lambda p, a: GoalBudget(p, a, clock))
+    rt, team = setup_team(tmp_path, {
+        'pm': [delegate(), finish(open_issues=['R1: still open'])],
+        'dev-1': [call('record_finding', {'finding': 'incorrect price'}),
+                  finish(review_findings=['Fee excluded from total'], **fields)],
+    }, policy=GoalPolicy())
+    chat = rt.chat
+
+    def delayed(*args, **kwargs):
+        reply = chat(*args, **kwargs)
+        if kwargs['agent_id'] == 'dev-1' and len(reviews(rt)) == 2:
+            clock.t = 197
+        return reply
+
+    monkeypatch.setattr(rt, 'chat', delayed)
+    result = team.assign('goal')
+    text = handback(result)
+    assert result.ok and len(reviews(rt)) == 2
+    assert 'R1 (dev-1): Fee excluded from total' in text and 'incorrect price' in text
+    task = next(e for e in rt.events if e['name'] == 'subtask')
+    if reason:
+        assert not task['ok'] and f'Review stopped early ({reason})' in text
+    else:
+        assert task['ok'] and 'Review ran over' in text and 'stopped early' not in text
+
+
+def test_review_finish_past_goal_deadline_does_not_bypass_recovery(tmp_path, monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr('orchestrator.team.GoalBudget', lambda p, a: GoalBudget(p, a, clock))
+    rt, team = setup_team(tmp_path, {
+        'pm': [delegate(), finish(open_issues=['R1: pending'])],
+        'dev-1': [finish(review_findings=['overstated claim'])],
+    }, policy=GoalPolicy(recovery_rounds=1))
+    chat = rt.chat
+
+    def late(*args, **kwargs):
+        result = chat(*args, **kwargs)
+        if kwargs['agent_id'] == 'dev-1':
+            clock.t = 610
+        return result
+
+    monkeypatch.setattr(rt, 'chat', late)
+    res = team.assign('goal')
+    assert res.ok and team._budget('test-1').recoveries == 1
+    assert not next(e for e in rt.events if e['name'] == 'subtask')['ok']
+    assert 'R1 (dev-1): overstated claim' in str(rt.chat_calls[-1]['messages'])

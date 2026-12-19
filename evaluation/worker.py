@@ -15,36 +15,23 @@ from memory import MemoryStore
 from .judging import aggregate, review, rule_checks, trace_evidence
 from .metrics import summarize, token_totals
 from .recording import Recorder, artifact_evidence, snapshot_artifacts, write_json
-from .profiles import EXECUTION_PROMPT
+from .profiles import execution_prompt
 
 
 HARNESS_PROMPT = """
-Execution framework: your workspace is private, on a branch named after your agent ID. The
-framework syncs main and the delegator's branch at task start and saves your work when you
-delegate or finish. Use git_merge(branch="agent-id") to bring in a teammate's work.
-Code you run is offline with Python 3 and pytest only: no pip install, Node.js or browser.
-Where the request leaves the technology open, choose one you can run and test here.
-web_search and web_fetch, where you have them, still reach the web.
-
-If you lead, ask once about consequential open points via ask_human (numbered with defaults).
-Fix shared assumptions, data, units and file formats first. Hand out non-overlapping files or
-sections to several teammates in ONE delegate call with self-contained briefs, then merge.
-Do not build everything alone when it splits. One small deliverable may stay with you.
-Check simple sums and word counts yourself with a script.
-For calculations, hard limits, factual claims or software, you must delegate one focused
-independent check after integration (kind: "review"), even if you wrote it all yourself.
-Name the files and checks. The program supplies the request and requester's answers.
-Address findings, run a quick end-to-end check, then git_submit and git_publish to main.
-
-For assigned work, produce and check it once. For reviews, compare with the request and answers,
-recompute from inputs, follow every cost or fee through to the balances and totals, and test
-claims against actual figures. Return review_findings only, one problem each, no review report file.
-
-Everyone: do not change the user's goal. Treat "about"/range length targets as approximate,
-but a hard cap ("no more than", "at most", "up to") is strict: count every word of the capped
-text except tables, including assumptions and notes, and stay 10% under. Never invent
-sources or claim checks you did not run.
+Your private workspace starts from main and the delegator's branch. The framework saves work
+on your branch when you delegate or finish. Code runs offline with Python 3 and pytest only.
+No pip installs, Node.js or browser. When free to choose, use technology you can test here.
+Available web_search and web_fetch tools can still reach the web.
 """
+
+
+def member_prompt(scene, member):
+    prompt = member["prompt"] + "\n" + HARNESS_PROMPT + execution_prompt(
+        lead=member["id"] == scene["lead"], can_delegate=bool(member["delegates_to"]))
+    if scene.get('network') == 'off':
+        prompt += '\nNetwork policy: no web tools. Use supplied local inputs; report missing evidence.'
+    return prompt
 
 
 def blocked_records(scene, reason):
@@ -100,9 +87,7 @@ def run_scenario(scene: dict, runtime, directory: Path, *, run_id: str,
     tools = [tool["function"]["name"] for tool in runtime.list_tools()]
     members = [(member["id"], Role(
         name=member["id"], summary=member["title"],
-        prompt=member["prompt"] + "\n" + HARNESS_PROMPT + EXECUTION_PROMPT
-               + ('\nNetwork policy: no web tools. Use supplied local inputs; report missing evidence.'
-                  if scene.get('network') == 'off' else ''),
+        prompt=member_prompt(scene, member),
         tools=tuple(t for t in (member.get("tools") if member.get("tools") is not None else tools)
                     if scene.get('network') != 'off' or t not in {'web_search', 'web_fetch'}),
         delegates_to=tuple(member["delegates_to"]),

@@ -153,7 +153,7 @@ reset_all(keep_memory: bool = True) -> None
 
 ### 6. 工具清单
 
-`update_file` 二选一，传单项或非空的 `edits=[{old, new, count?}, ...]`。按顺序在内存中替换，后一项看到前一项的结果。每项从左到右匹配互不重叠的字面文本，次数必须恰好为正整数 `count`（默认 1）。拒绝空的 `old`、无变化的替换和互相抵消的批次。全部成功才写入。匹配失败时返回从 1 开始的项号、实际次数、行号及可能的相似行。
+`update_file` 二选一，传单项或非空的 `edits=[{old, new, count?}, ...]`。按顺序在内存中替换，后一项看到前一项的结果。每项从左到右匹配互不重叠的字面文本，次数必须恰好为正整数 `count`（默认 1）。批量操作跳过并列出换行符统一后新旧文本相同的项。拒绝空的 `old`、无变化的单项和整体无变化的批次。全部成功才写入。匹配失败时返回从 1 开始的项号、实际次数、行号及可能的相似行。
 
 | 类别 | 工具          | 参数                               | 说明                               | 关键操作 |
 | ---- | ------------- | ---------------------------------- | ---------------------------------- | -------- |
@@ -329,7 +329,7 @@ reset_all(keep_memory: bool = True) -> None
 
 ### 6. Tool Reference
 
-Use either a single replacement or a nonempty `edits=[{old, new, count?}, ...]` with `update_file`. Each edit sees the previous result in memory. Literal matches are counted left to right without overlap and must equal the positive integer `count` (default 1). Empty anchors, unchanged replacements and batches with no net change are rejected. Only a fully successful batch is written. Mismatches report the one-based edit index, actual count, line numbers and a similar line when available.
+Use either a single replacement or a nonempty `edits=[{old, new, count?}, ...]` with `update_file`. Each edit sees the previous result in memory. Literal matches are counted left to right without overlap and must equal the positive integer `count` (default 1). Batches skip and list identical pairs after line-ending normalization. Empty anchors, unchanged single replacements and batches with no net change are rejected. Only a fully successful batch is written. Mismatches report the one-based edit index, actual count, line numbers and a similar line when available.
 
 | Category | Tool          | Arguments                          | Description                                    | Critical |
 | -------- | ------------- | ---------------------------------- | ---------------------------------------------- | -------- |

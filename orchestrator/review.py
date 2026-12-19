@@ -41,13 +41,15 @@ def _finding(text):
 class Review:
     """One clock from dispatch through queueing and retries. Goal time excludes human waits."""
 
-    def __init__(self, budget):
+    def __init__(self, budget, parent=None):
         self.findings = []
         self.ranked = 0  # how many leading findings the final list ranked; the rest are only notes
         self.observations = {}
         if budget:
             left = budget.seconds_left()
             self.duration = min(budget.policy.review_seconds, left - REVIEW_RESERVE_S)
+            if parent:
+                self.duration = min(self.duration, parent.seconds_left())
             reserve = left - self.duration
             self._remaining = lambda: budget.seconds_left() - reserve
         else:
@@ -58,11 +60,18 @@ class Review:
     def seconds_left(self):
         return max(0, self._remaining())
 
-    def control(self):
+    def wrapping_up(self):
+        return self.seconds_left() <= min(45, max(25, self.duration / 4))
+
+    def control(self, *, wrap=None):
         left = self.seconds_left()
         note = f'Review time left: {left:.1f}s. Findings recorded: {len(self.findings)}.'
         if left <= self.duration / 3:
             note += ' At most one third remains. Finish promptly and state any unchecked items.'
+        if wrap is None:
+            wrap = self.wrapping_up()
+        if wrap:
+            note += ' Only record_finding and finish are available. Submit the ranked list now.'
         # Repeated here because long reviews drop older turns, including the recording calls.
         return note + ''.join(f'\n- {text[:160]}' for text in self.findings)
 

@@ -429,3 +429,33 @@ def test_update_file_error_lists_stay_short():
     assert run("write_file", path="a", content="a\n" * 10000).ok
     failed = run("update_file", path="a", edits=[{"old": "a", "new": "b"}, {"old": "missing", "new": "x"}])
     assert "19, 20, 9980 more)" in failed.output and "Edit 2: expected 1, found 0" in failed.output
+
+
+@pytest.mark.parametrize('newline', ['\n', '\r\n'])
+def test_batch_skips_unchanged_pairs_and_preserves_line_endings(newline):
+    path = 'bulletin.md'
+    assert run('write_file', path=path, content=newline.join(['Title', 'Cost: 50', 'Total: 50'])).ok
+    reply = run('update_file', path=path, edits=[
+        {'old': 'Title\r\nCost', 'new': 'Title\nCost'},
+        {'old': '50', 'new': '55', 'count': 2},
+        {'old': 'Total: 55', 'new': 'Total: 55'},
+    ])
+    assert reply.ok
+    for i in (1, 3):
+        assert f'Edit {i} skipped: old and new are identical' in reply.output
+    target = runtime.create_sandbox('alice').workspace_dir / path
+    assert target.read_bytes() == newline.join(['Title', 'Cost: 55', 'Total: 55']).encode()
+
+
+@pytest.mark.parametrize('extra', [
+    [], [{'old': 'Title', 'new': 'Title'}],
+    [{'old': 'Title', 'new': 'Draft'}, {'old': '', 'new': ''}],
+    [{'old': 'Title', 'new': 'Draft'}, {'old': 'Cost', 'new': 'Sum', 'count': 2}],
+    [{'old': 'Title', 'new': 'Draft'}, {'old': 'Draft', 'new': 'Title'}],
+])
+def test_batch_with_unchanged_pairs_still_rejects_invalid_or_empty_changes(extra):
+    assert run('write_file', path='doc', content='Title\nCost').ok
+    pair = {'old': 'Title\r\nCost', 'new': 'Title\nCost'}
+    assert not run('update_file', path='doc', **pair).ok
+    assert not run('update_file', path='doc', edits=[pair, *extra]).ok
+    assert run('read_file', path='doc').output == 'Title\nCost'

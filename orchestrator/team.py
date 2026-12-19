@@ -52,7 +52,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from .agent import Agent, AgentSpec, HumanRequest, InternalTool, MemoryProvider, RunResult, ToolContext
-from .budget import MIN_REVIEW_S, REVIEW_RESERVE_S, GoalBudget, GoalPolicy
+from .budget import MIN_REVIEW_S, REVIEW_RESERVE_S, GoalBudget, GoalPolicy, WorkWindow
 from .continuation import is_continue
 from .contracts import RuntimeAPI, ToolResult
 from .delivery import handoff as delivery_handoff, inventory, workspace_digest
@@ -321,7 +321,8 @@ class Team:
 
     def _run_task(self, agent_id: str, task_id: str, text: str, *, kind: str, start: float | None = None,
                   subject: str | None = None, base: str | None = None,
-                  continuation: str | None = None, review: Review | None = None) -> RunResult:
+                  continuation: str | None = None, review: Review | None = None,
+                  window: WorkWindow | None = None) -> RunResult:
         """Run a task on `agent_id` once it is free.
 
         `subject` names its commits (default: text); `base` is the delegator, whose branch the
@@ -345,7 +346,7 @@ class Team:
         emit(self._on_trace, "task_resume" if continuation is not None else "task_start", agent_id, task_id,
              kind=kind, text=text, parent_task_id=task_id.rsplit(".", 1)[0] if kind == "subtask" else None)
         # A continuation starts its own clock after admission, even if the old deadline expired.
-        queue_budget = review or self._budget(task_id)
+        queue_budget = review or window or self._budget(task_id)
         if not self._claim(agent_id, queue_budget if continuation is None else None):
             res = RunResult(False, "queue_timeout",
                             f"{agent_id} stayed busy for {self.queue_timeout_s:g} s, so this task never started.",
@@ -390,7 +391,7 @@ class Team:
             seg_before = workspace_digest(self._rt, agent_id) if (kind == 'goal' and continuation is not None and budget) else None
             attempt_facts = []
             for _ in range(attempts):
-                res = self._attempt(member, task_id, prompt, review=review,
+                res = self._attempt(member, task_id, prompt, review=review, window=window,
                                     max_steps=budget.policy.recovery_calls if continuation is not None else None)
                 attempt_facts.append(res.progress)
                 # Only a failed model call is worth a fresh start. Out of time, out of steps
@@ -440,6 +441,10 @@ class Team:
                     goal_data['result'] = res
             if kind == "subtask":
                 handoff = '' if review else subtask_handoff(agent_id, res, saved)
+                if window and res.stop_reason == 'deadline':
+                    paths = progress.changed_paths
+                    changed = 'unknown' if paths is None else ', '.join(paths) or 'none'
+                    handoff += f'\nWork cut short. Changed files: {changed}. Branch saved: {progress.branch_saved}.'
                 if budget and res.stop_reason in {'empty_final', 'max_steps', 'deadline', 'unverified_finish'}:
                     budget.note_interruption(agent_id)
                 # The facts header already reports unchanged files for successful read-only tasks.
@@ -514,7 +519,7 @@ class Team:
 
     def _attempt(self, member: Member, task_id: str, prompt: str, *,
                  fork: list[dict] | None = None, max_steps=None, pm_consultation: bool = False,
-                 review: Review | None = None) -> RunResult:
+                 review: Review | None = None, window: WorkWindow | None = None) -> RunResult:
         """Run one task on `member`, pausing for the human as often as it asks.
 
         With `fork`, the run continues from that conversation instead of the member's history
@@ -532,7 +537,7 @@ class Team:
                     fork = []  # no previous production or private conversation in a review
                 history = list(member.history) if fork is None else fork
                 history_goal = member.history_goal
-            agent = member.agent
+            agent = member.agent.worker(window) if window else member.agent
             if review:
                 agent = agent.reviewer(review)
                 dialogue = '\n'.join(answers) or 'No human answers received.'
@@ -654,7 +659,7 @@ class Team:
                                  f"{target} is waiting on you, directly or through a teammate, so waiting "
                                  f"for {target} would never end. Put what you need from them in your reply instead.")
             budget = self._budget(ctx.task_id)
-            reviews = {target: Review(budget) for target in review_targets}
+            reviews = {target: Review(budget, ctx.window) for target in review_targets}
             if any(r.duration < MIN_REVIEW_S for r in reviews.values()):
                 message = (f"Too little time for an independent review (under {MIN_REVIEW_S}s after reserving "
                            f"{REVIEW_RESERVE_S}s). "
@@ -667,6 +672,9 @@ class Team:
             rejection = budget.assign(jobs) if budget else None
             if rejection:
                 return _fail('goal_budget', rejection)
+            window = ctx.window
+            if budget and ctx.agent_id == budget.owner and '.' not in ctx.task_id:
+                window = budget.work_window()
             self._waits.setdefault(ctx.agent_id, set()).update(names)
             planned = [(target, self._child_id(ctx.task_id), task) for target, task in jobs]
             if ctx.agent_id == self.lead:  # teammates may ask it questions while it waits
@@ -677,7 +685,7 @@ class Team:
             self._post(ctx.agent_id, f"@{target} {task}")
             res = self._run_task(target, sub_id, f"Task from {ctx.agent_id}:\n{task}", kind="subtask",
                                  start=delegated_at, subject=task, base=ctx.agent_id,
-                                 review=reviews.get(target))
+                                 review=reviews.get(target), window=None if target in reviews else window)
             self._post(target, res.output)
             return target, sub_id, res
 
@@ -805,7 +813,7 @@ class Team:
             with self._lock:
                 waiting = self._waiting.get(ctx.task_id.split(".")[0])
             # A commitment can directly answer a teammate, with or without a delegation fork.
-            res = self._attempt(self.members[self.lead], ctx.task_id, prompt, pm_consultation=True,
+            res = self._attempt(self.members[self.lead], ctx.task_id, prompt, pm_consultation=True, window=ctx.window,
                                 fork=waiting.messages if waiting else None)
             with self._lock:
                 record = self._goal_records.get(ctx.task_id.split('.')[0])

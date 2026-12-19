@@ -777,15 +777,26 @@ def test_tester_may_report_a_failing_test_as_a_finding(tmp_path):
 
 
 def test_evaluation_prompt_scopes_reviews_and_keeps_parallel_production():
-    from evaluation.profiles import EXECUTION_PROMPT
-    from evaluation.worker import HARNESS_PROMPT
+    from evaluation.worker import member_prompt
+    from orchestrator.review import REVIEW_PROMPT
 
-    prompt = ' '.join((HARNESS_PROMPT + EXECUTION_PROMPT).split())
-    assert 'Parallelize independent production work' in prompt
-    assert 'you must delegate one focused independent check' in prompt
-    assert 'even if you wrote it all yourself' in prompt and "requester's answers" in prompt
-    assert 'follow every cost or fee through to the balances' in prompt
-    assert 'sums and word counts yourself' in prompt
-    assert 'review_findings' in prompt and 'no review report file' in prompt
-    assert 'ONE delegate call' in prompt and 'kind: "review"' in prompt
-    assert 'headlines, summaries and tables' in prompt and 'Leave partial fixes open' in prompt
+    def prompt(agent, targets):
+        member = {'id': agent, 'prompt': 'Role.', 'delegates_to': targets}
+        return ' '.join(member_prompt({'lead': 'coordinator', 'network': 'off'}, member).split())
+
+    lead = prompt('coordinator', ['writer'])
+    worker = prompt('writer', [])
+    manager = prompt('editor', ['writer'])
+    for text in (lead, worker, manager):
+        assert 'Network policy: no web tools' in text and len(text) < 2913
+    for text in (lead, manager):
+        assert 'ONE delegate call' in text and 'git_merge' in text
+        assert 'headlines, summaries and tables' in text and 'Leave partial fixes open' in text
+    assert 'you must delegate one focused independent check' in lead and 'kind: "review"' in lead
+    assert 'even if you wrote it all yourself' in lead and "requester's answers" in lead
+    assert 'sums and word counts yourself' in lead and 'git_publish' in lead
+    for text in (worker, manager):
+        assert all(term not in text for term in ('you must', 'ask_human', 'git_publish'))
+        assert 'Do not report its absence' in text and 'open_issues' in text
+    assert 'git_merge' not in worker and 'ONE delegate call' not in worker
+    assert 'trace costs through totals' in REVIEW_PROMPT and 'review_findings' in REVIEW_PROMPT
