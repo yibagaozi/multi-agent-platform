@@ -625,11 +625,11 @@ def test_program_handoff_lists_issues_no_finish_accounted_for(tmp_path):
     assert data['outstanding_issues'][0]['id'] == 'R1'
 
 
-def test_review_findings_are_optional_and_validated():
+def test_review_findings_are_asked_for_but_tolerated_when_missing():
     from orchestrator.finish import FINISH_SCHEMA, parse_finish_args
 
     schema = FINISH_SCHEMA['function']['parameters']
-    assert 'review_findings' not in schema['required']
+    assert 'review_findings' in schema['required']
     assert schema['properties']['review_findings']['items'] == {'type': 'string'}
     parsed, err = parse_finish_args({'summary': 'ok'})
     assert err is None and parsed['review_findings'] == []

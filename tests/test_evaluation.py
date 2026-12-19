@@ -334,3 +334,24 @@ def test_judge_asks_for_room_to_think_before_its_json_verdict():
                       evidence=[{"id": "trace-1", "kind": "trace", "text": "done"}], chat=chat, task_id="t1")
     assert verdicts[0]["status"] != "error", verdicts
     assert seen["max_tokens"] == REVIEW_MAX_TOKENS > 8192
+
+
+@pytest.mark.parametrize("replies, status, calls", [
+    (["", '{"criteria":[{"id":"c1","status":"failed","evidence_ids":["trace-1"],"reason":"shown"}]}'], "failed", 2),
+    ([None, ""], "error", 2),  # one retry, then report the error
+    (["not json"], "error", 1),
+])
+def test_judge_retries_once_when_reasoning_used_up_the_reply(replies, status, calls):
+    from evaluation.judging import review
+    seen = []
+
+    def chat(messages, **kwargs):
+        seen.append((messages, kwargs["temperature"]))
+        return SimpleNamespace(content=replies[len(seen) - 1])
+
+    verdicts = review([{"id": "c1", "description": "done"}], task="t",
+                      evidence=[{"id": "trace-1", "kind": "trace", "text": "done"}], chat=chat, task_id="t1")
+    assert verdicts[0]["status"] == status and len(seen) == calls
+    if calls == 2:
+        assert len(seen[0][0]) == 2 and "Reason briefly" in seen[1][0][-1]["content"]
+        assert seen[0][1] == 0 < seen[1][1]

@@ -22,7 +22,8 @@ HARNESS_PROMPT = """
 Execution framework: your workspace is private, on a branch named after your agent ID. The
 framework syncs main and the delegator's branch at task start and saves your work when you
 delegate or finish. Use git_merge(branch="agent-id") to bring in a teammate's work.
-Code you run is offline with Python 3 and pytest only: no pip install and no Node.js.
+Code you run is offline with Python 3 and pytest only: no pip install, Node.js or browser.
+Where the request leaves the technology open, choose one you can run and test here.
 web_search and web_fetch, where you have them, still reach the web.
 
 If you lead: first check the request for open points that would change the result and, if

@@ -49,9 +49,11 @@ FINISH_SCHEMA = {
                 "review_findings": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": ("Material problems in work you were asked to review or test, one per entry, "
-                                    "most serious first. Give the location, problem and proposed fix. "
-                                    "Skip cosmetic nits. Omit or use [] if none."),
+                    "description": ("Material problems in work you were asked to check, review or test, one per "
+                                    "entry, most serious first. Give the location, problem and proposed fix. "
+                                    "Include problems you also wrote in a file or the summary: only entries here "
+                                    "are tracked. Skip cosmetic nits and checks that passed. "
+                                    "[] if there are none or you reviewed nothing."),
                 },
                 "resolved_issues": {
                     "type": "array",
@@ -63,7 +65,7 @@ FINISH_SCHEMA = {
                     ),
                 },
             },
-            "required": ["summary", "artifacts", "checks", "open_issues"],
+            "required": ["summary", "artifacts", "checks", "open_issues", "review_findings"],
         },
     },
 }

@@ -403,12 +403,13 @@ team = Team(runtime, members=members, lead="lead",
 | `GoalPolicy` | `recovery_calls` | `16` | Model call cap per recovery round (profiles default `20`). |
 | `GoalPolicy` | `recovery_seconds` | `120` | Active seconds per owner-only recovery round. With `finalize_steps` enabled, closing starts at min(60 s, 35%) and the final turn at min(20 s, 15%) of this round left. |
 
-Call `finish` alone with `summary`, `artifacts`, `checks` and `open_issues`. The optional
-`review_findings` and `resolved_issues` fields are arrays of strings.
+Call `finish` alone with `summary`, `artifacts`, `checks`, `open_issues` and `review_findings`.
+`resolved_issues` is optional. The schema asks for `review_findings` every time (`[]` if none), so
+that leaving it out is not mistaken for a clean review; a call without it is still accepted.
 
 - List material defects in reviewed work in `review_findings`, most serious first. Give each
-  problem its own entry with the location, defect and proposed fix. Omit the field or use
-  `[]` for a clean review. The verification report and delivery retain these findings.
+  problem its own entry with the location, defect and proposed fix. Leave out checks that
+  passed. Use `[]` for a clean review. The verification report and delivery retain these findings.
 - The delegator assigns local IDs (`R1`, `R2`, …) to each teammate's findings. That teammate's
   `open_issues` remain visible as unnumbered limitations. If a teammate returns no findings,
   the delegator numbers its `open_issues` for backward compatibility. Nested outstanding
