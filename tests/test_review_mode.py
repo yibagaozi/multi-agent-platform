@@ -75,6 +75,37 @@ def test_tools_restricted_even_for_unadvertised_calls_and_role_restored(tmp_path
     assert 'record_finding' not in str(reviews(rt)[-1]['tools'])
 
 
+@pytest.mark.parametrize('rejected,policy,overrides', [
+    (2, GoalPolicy(), {}),  # the third invalid finish ends the review
+    (0, GoalPolicy(max_model_calls=4, reserve_calls=2), {'finalize_steps': 1}),  # last shared call
+])
+def test_last_malformed_finish_keeps_its_findings(tmp_path, rejected, policy, overrides):
+    bad = finish(summary='', review_findings=['total is wrong'])
+    rt, team = setup_team(tmp_path, {
+        'pm': [delegate(), finish(open_issues=['R1: still open'])],
+        'dev-1': [bad] * (rejected + 1),
+    }, policy=policy, **overrides)
+    result = team.assign('report')
+    assert len(reviews(rt)) == rejected + 1
+    assert 'R1 (dev-1): total is wrong' in handback(result) and 'R2 (' not in handback(result)
+
+
+def test_direct_finish_delivers_ranked_findings_and_clips_only_above_1200(tmp_path):
+    findings = ['a' * 1200, 'b' * 1201, 'missing date']
+    rt, team = setup_team(tmp_path, {
+        'pm': [delegate(), finish(open_issues=['R1, R2, R3: still open'])],
+        'dev-1': [finish(review_findings=findings)],
+    }, policy=GoalPolicy())
+    result = team.assign('report')
+    assert result.ok and len(reviews(rt)) == 1
+    issues = handback(result).split('Issues your teammates reported back:\n')[1]
+    assert issues.splitlines()[:3] == [
+        '- R1 (dev-1): ' + findings[0],
+        '- R2 (dev-1): ' + 'b' * 1200 + '…',
+        '- R3 (dev-1): missing date',
+    ]
+
+
 def test_ranked_findings_deduplicate_and_overflow_without_extra_ids(tmp_path):
     problems = [f'problem {i}' for i in range(7)]
     rt, team = setup_team(tmp_path, {

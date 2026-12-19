@@ -778,7 +778,7 @@ class Team:
                     text = _LOCAL_ISSUE_LABEL.sub('', text) or text
                     added.append({'id': f'R{len(issues) + 1}', 'from': source, 'subtask': sub_id, 'text': text})
                     issues.append(added[-1])
-            lines = "\n".join(f"- {item['id']} ({item['from']}): {_clip(item['text'], 400)}" for item in added)
+            lines = "\n".join(f"- {item['id']} ({item['from']}): {_clip(item['text'], 1200)}" for item in added)
             parts.append("Issues your teammates reported back:\n" + lines + "\nBefore you deliver, fix each one "
                          "wherever it occurs across all delivered files, including headlines, summaries and tables. "
                          "Leave partial fixes open. Make targeted edits and avoid unsupported claims. In finish, "

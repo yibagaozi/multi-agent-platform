@@ -6,18 +6,22 @@ from .budget import REVIEW_RESERVE_S, GoalPolicy
 from .contracts import ToolResult
 
 REVIEW_TOOLS = {'list_dir', 'read_file', 'run_python', 'run_tests', 'web_search', 'web_fetch'}
-REVIEW_PROMPT = """Independently check the named work against the original request and human answers.
+REVIEW_PROMPT = """Independently check the named work against the original request and replies.
+Before reading it, work out from them what each deliverable must convey: material requirements, dates,
+figures, qualifications and requester answers. Then look for omissions as well as errors, beyond the
+assigned checks too. Side notes don't count toward the main deliverable. Ignore immaterial detail.
 Recompute from inputs, trace costs through totals and test claims against actual figures.
-Read and test only. Never change deliverables or write a report. Keep probes in .validation/ or .scratch/.
-Record each material problem immediately with record_finding. Report at most 5, most serious first,
-one problem per finding with location and proposed fix. Call finish alone with ranked review_findings,
-checks performed and any gaps in open_issues. Use [] for artifacts. Stop when the requested checks are done."""
+Read and test only. Never edit deliverables or write a report. Keep probes in .validation/ or .scratch/
+and batch them in one script when possible. If more checks remain after you find a material problem,
+save it with record_finding first. When done, go straight to finish alone. Rank up to 5 review_findings,
+violated requirements first, one problem per finding with location and fix. Summarize checks without
+repeating findings. Put gaps in open_issues and use [] for artifacts."""
 MAX_FINDINGS = 5
 RECORD_FINDING = {
     'type': 'function',
     'function': {
         'name': 'record_finding',
-        'description': 'Save one material problem immediately so it survives interruption.',
+        'description': 'Save one material problem before further checks. If done, call finish directly.',
         'parameters': {'type': 'object', 'properties': {'finding': {'type': 'string'}},
                        'required': ['finding']},
     },

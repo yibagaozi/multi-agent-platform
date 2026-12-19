@@ -29,13 +29,45 @@ def read_file(ctx: Context, path: str, start_line: int = 1) -> str:
     return text
 
 
+def _counts(text):
+    lines = text.splitlines()
+    words = outside = 0
+    in_table = False
+    for i, line in enumerate(lines):
+        # A pipe header followed by a delimiter row starts a table, even without outer pipes.
+        if "|" not in line:
+            in_table = False
+        elif not in_table and i + 1 < len(lines):
+            separator = lines[i + 1].strip()
+            in_table = "|" in separator and all(
+                re.fullmatch(r":?-+:?", cell.strip()) for cell in separator.strip("|").split("|"))
+        count = len(line.split())
+        words += count
+        if not in_table:
+            outside += count
+    result = f"Approximate counts: {len(lines)} lines, {words} words, {outside} words outside Markdown tables"
+    if re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", text):
+        result += f", {sum(not c.isspace() for c in text)} non-whitespace characters"
+    return result
+
+
+def _write_result(path, text, skipped=()):
+    result = "\n".join([f"Wrote {path}", *skipped])
+    if Path(path).suffix.lower() in {".md", ".txt"}:
+        try:
+            result += "\n" + _counts(text)
+        except Exception:
+            pass  # The write already succeeded. Counts are advisory.
+    return result
+
+
 @tool
 def write_file(ctx: Context, path: str, content: str) -> str:
     """Create a text file, replacing any existing one."""
     target = ctx.path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    return f"Wrote {path}"
+    return _write_result(path, content)
 
 
 _MISSING = object()
@@ -114,7 +146,7 @@ def update_file(ctx: Context, path: str, old: str = _MISSING, new: str = _MISSIN
         staged.replace(target)
     finally:
         staged.unlink(missing_ok=True)
-    return "\n".join([f"Wrote {path}", *skipped])
+    return _write_result(path, text, skipped)
 
 
 @tool(critical=True)

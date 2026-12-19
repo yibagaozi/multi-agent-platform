@@ -31,6 +31,37 @@ def test_file_roundtrip():
     assert run("list_dir").output == "notes/"
 
 
+@pytest.mark.parametrize("path, content, counts", [
+    ("report.MD", "Two words\n| A | B |\n| --- | --- |\n| 1 | 2 |\nLast line\n",
+     "5 lines, 19 words, 4 words outside Markdown tables"),
+    ("table.md", "A | B\n:--- | ---:\n1 | 2\n\nA | unrelated",
+     "5 lines, 12 words, 3 words outside Markdown tables"),
+    ("notes.txt", "one\ttwo\n\nthree", "3 lines, 3 words, 3 words outside Markdown tables"),
+    ("notes.TXT", "你好世界\n下一行", "2 lines, 2 words, 2 words outside Markdown tables, 7 non-whitespace characters"),
+])
+def test_write_file_approximate_counts(path, content, counts):
+    result = run("write_file", path=path, content=content)
+    assert result.ok and result.output == f"Wrote {path}\nApproximate counts: {counts}"
+
+
+def test_count_failure_preserves_successful_write(monkeypatch):
+    def fail(text):
+        raise ValueError("unavailable")
+
+    monkeypatch.setattr("runtime.tools.files._counts", fail)
+    result = run("write_file", path="a.md", content="one")
+    assert result.ok and result.output == "Wrote a.md"
+    assert run("read_file", path="a.md").output == "one"
+
+
+def test_no_counts_on_code_or_failed_edits():
+    assert run("write_file", path="a.py", content="x = 1").output == "Wrote a.py"
+    assert run("update_file", path="a.py", old="1", new="2").output == "Wrote a.py"
+    assert run("write_file", path="a.md", content="one").ok
+    failed = run("update_file", path="a.md", old="absent", new="two")
+    assert not failed.ok and failed.output == "File unchanged.\nEdit 1: expected 1, found 0 matches (lines: none)"
+
+
 def test_long_file_is_read_in_whole_line_parts():
     lines = [f"line {i:04d} " + "x" * 80 + "\n" for i in range(1, 301)]
     assert run("write_file", path="big.py", content="".join(lines)).ok
@@ -437,14 +468,16 @@ def test_batch_skips_unchanged_pairs_and_preserves_line_endings(newline):
     assert run('write_file', path=path, content=newline.join(['Title', 'Cost: 50', 'Total: 50'])).ok
     reply = run('update_file', path=path, edits=[
         {'old': 'Title\r\nCost', 'new': 'Title\nCost'},
-        {'old': '50', 'new': '55', 'count': 2},
+        {'old': '50', 'new': '55 each', 'count': 2},
         {'old': 'Total: 55', 'new': 'Total: 55'},
     ])
     assert reply.ok
+    assert reply.output.splitlines()[0] == 'Wrote bulletin.md'
+    assert 'Approximate counts: 3 lines, 7 words, 7 words outside Markdown tables' in reply.output
     for i in (1, 3):
         assert f'Edit {i} skipped: old and new are identical' in reply.output
     target = runtime.create_sandbox('alice').workspace_dir / path
-    assert target.read_bytes() == newline.join(['Title', 'Cost: 55', 'Total: 55']).encode()
+    assert target.read_bytes() == newline.join(['Title', 'Cost: 55 each', 'Total: 55 each']).encode()
 
 
 @pytest.mark.parametrize('extra', [

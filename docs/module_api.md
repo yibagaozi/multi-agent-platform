@@ -153,6 +153,8 @@ reset_all(keep_memory: bool = True) -> None
 
 ### 6. 工具清单
 
+`write_file` 和 `update_file` 成功时首行仍为 `Wrote <path>`，后续保留批量跳过提示。对 `.md` 和 `.txt`（忽略大小写），末尾追加写入后全文的估算值，如 `Approximate counts: 8 lines, 50 words, 32 words outside Markdown tables`。按空白分词，表格从含竖线的表头和分隔行开始。含中日韩文字时另附非空白字符数，如 `, 120 non-whitespace characters`。统计失败不影响写入，省略统计行。
+
 `update_file` 二选一，传单项或非空的 `edits=[{old, new, count?}, ...]`。按顺序在内存中替换，后一项看到前一项的结果。每项从左到右匹配互不重叠的字面文本，次数必须恰好为正整数 `count`（默认 1）。批量操作跳过并列出换行符统一后新旧文本相同的项。拒绝空的 `old`、无变化的单项和整体无变化的批次。全部成功才写入。匹配失败时返回从 1 开始的项号、实际次数、行号及可能的相似行。
 
 | 类别 | 工具          | 参数                               | 说明                               | 关键操作 |
@@ -328,6 +330,8 @@ reset_all(keep_memory: bool = True) -> None
 - A crashed tool call does not affect other sandboxes or stop the evaluation process.
 
 ### 6. Tool Reference
+
+On success, `write_file` and `update_file` return `Wrote <path>` first, followed by any skipped edits. For `.md` and `.txt` (case-insensitive), they append estimates for the resulting file, e.g. `Approximate counts: 8 lines, 50 words, 32 words outside Markdown tables`. Words split on whitespace. A pipe header and delimiter row start a table. CJK text also gets a character count, e.g. `, 120 non-whitespace characters`. If counting fails, the write still succeeds without the counts line.
 
 Use either a single replacement or a nonempty `edits=[{old, new, count?}, ...]` with `update_file`. Each edit sees the previous result in memory. Literal matches are counted left to right without overlap and must equal the positive integer `count` (default 1). Batches skip and list identical pairs after line-ending normalization. Empty anchors, unchanged single replacements and batches with no net change are rejected. Only a fully successful batch is written. Mismatches report the one-based edit index, actual count, line numbers and a similar line when available.
 

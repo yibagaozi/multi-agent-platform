@@ -762,7 +762,8 @@ class Agent:
 
     def _reject_invalid_finish(self, state: RunState, call_id: str, args, err: str, start: float) -> RunResult | None:
         self._record(state, call_id, FINISH, args, _error("invalid_args", err))
-        if self._review and self._review.seconds_left() <= 0 and isinstance(args, dict):
+        last_try = state.final_only or state.finish_rejections >= 2 or not self._can_call_again(state, start)
+        if self._review and last_try and isinstance(args, dict):
             # Even a malformed summary can accompany a usable last list. No retry is possible.
             findings = args.get('review_findings')
             if isinstance(findings, list):

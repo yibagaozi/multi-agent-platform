@@ -3,9 +3,12 @@ import copy
 from orchestrator.budget import GoalPolicy
 
 SHARED_PROMPT = """
-Respect the goal and displayed budget. Allow flexibility for approximate lengths. For hard caps count
-all words except tables, including notes and assumptions, and stay 10% under. Never invent sources.
-Keep temporary checks in .validation/ or .scratch/ until delivery. Defer optional cleanup.
+Respect the goal and budget. Aim for the middle of length ranges and stay below hard caps. Use the
+counts write_file and update_file return: all words outside tables, notes and assumptions included.
+If over, cut once in bulk, keeping required facts. To show something works, run each step once on
+fresh state, confirm expected outcomes, generate the deliverable from those results and regenerate it
+after relevant changes.
+Never invent sources. Keep checks in .validation/ or .scratch/ until delivery. Defer optional cleanup.
 Report only real files and checks performed. Disclose material failures.
 """
 
