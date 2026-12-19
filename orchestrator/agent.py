@@ -31,7 +31,8 @@ from .context import compact_messages, merge_user_messages, message_size
 from .delivery import handoff as delivery_handoff, inventory as delivery_inventory, workspace_digest
 from .finish import (FINISH, FINISH_SCHEMA, carry_unaccounted_issues, format_rejection, issue_reminder,
                      outstanding_issues, parse_finish_args, verify_finish)
-from .progress import TaskProgress, _norm_path as _workspace_path
+from .progress import TaskProgress, _norm_path as _workspace_path, edit_path
+from .review import RECORD_FINDING, REVIEW_PROMPT, REVIEW_TOOLS, Review
 from .evidence import EvidenceData, EvidenceStore, recent_evidence
 
 log = logging.getLogger(__name__)
@@ -83,10 +84,9 @@ WRITE_IN_PARTS = (
 CONTEXT_GUIDANCE = (
     '\nLarge files do not fit in chat. Avoid paging through whole files. Use run_python '
     'when available to locate relevant definitions and print short snippets, then patch '
-    'in place and verify. When leading a team, delegate implementation early, before '
-    'reading the implementation yourself. Preserve unrelated work. For extensions, '
-    'use update_file with short unique anchors or run_python to patch one section '
-    'at a time. Do not rewrite a whole large file in one tool call. ' + WRITE_IN_PARTS + ' '
+    'in place and verify. Agree on inputs and interfaces before delegating independent parts together. '
+    'Preserve unrelated work. Prefer update_file with short unique anchors or a batch of edits. '
+    'Do not rewrite a whole large file in one tool call. ' + WRITE_IN_PARTS + ' '
     'For approximate length targets, trim at most once, then deliver. '
     'Batch related checks in one run_python script when available. '
     'Run checks that depend on pending teammate work after merging it, without polling. '
@@ -365,7 +365,9 @@ class Agent:
         budget_provider=None,
         evidence_provider: Callable[[str], EvidenceStore] | None = None,
         verification_provider: Callable[[str], dict] | None = None,
+        review: Review | None = None,
     ) -> None:
+        self._review = review
         self.spec = spec
         self._rt = runtime
         self._internal = {_tool_name(t.schema): t for t in internal_tools or []}
@@ -377,6 +379,15 @@ class Agent:
         self._evidence_provider = evidence_provider
         self._verification_provider = verification_provider
         self._b_tools, self._all_tools, self._schemas = self._build_toolset()
+
+    def reviewer(self, review: Review) -> Agent:
+        # Keep role, history and tools intact for the member's next production assignment.
+        spec = replace(self.spec, system_prompt=REVIEW_PROMPT, tools=sorted(self._b_tools & REVIEW_TOOLS),
+                       completion='finish', allow_ask_human=False)
+        return Agent(spec, self._rt, internal_tools=[InternalTool(RECORD_FINDING, review.record)],
+                     clock=self._clock, sleep=self._sleep, on_trace=self._on_trace, review=review,
+                     budget_provider=self._budget_provider, evidence_provider=self._evidence_provider,
+                     verification_provider=self._verification_provider)
 
     def _evidence(self, state):
         store = self._evidence_provider(state.task_id) if self._evidence_provider else None
@@ -438,6 +449,10 @@ class Agent:
             had_queued = bool(state.queued)
             while state.queued:
                 call = state.queued.pop(0)
+                if self._review and self._review.seconds_left() <= 0 and call.get('name') not in {FINISH, 'record_finding'}:
+                    self._record(state, call.get('id', ''), call.get('name', ''), call.get('args'),
+                                 _error('deadline', 'Review time expired. Tool was not executed.'))
+                    continue
                 if (self.spec.completion == 'finish' and not state.pm_consultation
                         and call.get("name") == FINISH):
                     done = self._handle_finish_call(state, call, start)
@@ -481,7 +496,7 @@ class Agent:
                               f"{n} times in a row with the same arguments.")
                     return self._finish(state, start, False, "stuck", output, fingerprint=fingerprint)
 
-            limit = state.step_limit if state.step_limit is not None else self.spec.max_steps
+            limit = self._step_limit(state)
             if state.steps >= limit:
                 output = self._stopped(state, "max_steps")
                 return self._finish(state, start, False, "max_steps", output)
@@ -525,7 +540,13 @@ class Agent:
             else:
                 schemas = [s for s in self._schemas if _tool_name(s) not in blocked]
             control = ''
-            if self.spec.finalize_steps or budget:
+            if self._review:
+                control = self._review.control()
+                if budget:
+                    control += f' Shared calls available including this call: {left}.'
+                if state.final_only:
+                    control += ' FINAL CALL ONLY: call finish now.'
+            elif self.spec.finalize_steps or budget:
                 if state.final_only:
                     phase_msg = ('FINAL CALL ONLY: call finish now '
                                  'with saved paths, checks run, open issues and any review findings.'
@@ -593,6 +614,8 @@ class Agent:
                         budget=budget.snapshot() if budget else None)
             resp = self._chat(state, start, messages, schemas, budget)
             if isinstance(resp, Exception):
+                if self._review and self._review.seconds_left() <= 0:
+                    return self._finish(state, start, False, 'deadline', '')
                 return self._finish(state, start, False, "llm_error", f"Model call failed: {resp!r}")
 
             _add_usage(state.usage, resp.usage)
@@ -669,8 +692,8 @@ class Agent:
         elif self.spec.context_chars:
             item = {'name': name, 'ok': result.ok, 'text': state.messages[-1]['content'],
                     'detail': _evidence_detail(name, args)}
-            if name in {'write_file', 'update_file'} and isinstance(args, dict) and args.get('path'):
-                item['edit_path'] = _norm_path(args['path'])
+            if name in {'write_file', 'update_file'}:
+                item['edit_path'] = edit_path(args)
             eid = self._evidence(state).add(item)
             if eid:
                 state.references[msg_idx] = eid
@@ -698,7 +721,11 @@ class Agent:
             result.output[:1000],
         )
         state.outcomes.append(outcome)
-        state.progress.observe(outcome)
+        if self._review:
+            self._review.observe(outcome)
+        # A forbidden tool guessed by a reviewer never attempted a workspace edit.
+        if not self._review or name in self._all_tools:
+            state.progress.observe(outcome)
 
     def _reject_invalid_finish(self, state: RunState, call_id: str, args, err: str, start: float) -> RunResult | None:
         self._record(state, call_id, FINISH, args, _error("invalid_args", err))
@@ -741,6 +768,14 @@ class Agent:
         prior = vctx.get("prior_progress", [])
         effective = TaskProgress.combine([*prior, state.progress]) if prior else state.progress
         unmerged = [b for b in vctx.get("unmerged_branches", []) if b not in effective.merged_branches]
+        if self._review:
+            parsed['review_findings'] = self._review.merge(parsed.get('review_findings', []))
+            if self._review.seconds_left() <= 0:
+                if source == 'finish_tool':
+                    self._record(state, call_id or '', FINISH, raw_args,
+                                 _error('deadline', 'Review expired. Findings retained.'))
+                return self._finish(state, start, False, 'deadline', '',
+                                    verification={'open_issues': parsed['open_issues']})
         report = verify_finish(
             runtime=self._rt,
             agent_id=state.agent_id,
@@ -816,7 +851,7 @@ class Agent:
         self, state: RunState, start: float, reason: StopReason, *, verification: dict | None = None
     ) -> RunResult:
         partial = self._finish(state, start, False, reason, self._stopped(state, reason), verification=verification)
-        if hasattr(self._rt, "create_sandbox"):
+        if not self._review and hasattr(self._rt, "create_sandbox"):
             observed = delivery_inventory(self._rt, [state.agent_id], state.agent_id)
             delivery, summary = delivery_handoff(state.task_id, partial, observed)
             partial = replace(partial, output=summary, delivery=delivery)
@@ -842,6 +877,10 @@ class Agent:
         verification: dict | None = None,
     ) -> RunResult:
         state.active_ms += int((self._clock() - start) * 1000)
+        if self._review and not ok and not suspension:
+            output = self._review.interrupted(reason, state.partial_reads)
+            verification = {**(verification or {}), 'status': 'unverified',
+                            'review_findings': list(self._review.findings)}
         outstanding = [] if suspension else outstanding_issues(self._reported_issues(state), verification)
         self._trace(state, "agent_pause" if suspension else "agent_finish", ok=ok,
                     stop_reason=reason, output=output, active_ms=state.active_ms,
@@ -873,6 +912,8 @@ class Agent:
         nor counts as another step or another call against the goal budget.
         """
         for retry in range(self.spec.model_retries + 1):
+            if self._review and self._review.seconds_left() <= 0:
+                return TimeoutError('Review time expired')
             try:
                 return self._rt.chat(
                     messages,
@@ -885,6 +926,8 @@ class Agent:
                 log.warning("chat failed for %s/%s: %r", state.agent_id, state.task_id, exc)
                 wait = self.spec.model_retry_wait_s * 2 ** retry
                 time_left = [budget.seconds_left()] if budget else []
+                if self._review:
+                    time_left.append(self._review.seconds_left())
                 if self.spec.deadline_s is not None:
                     elapsed = state.active_ms / 1000 + self._clock() - start
                     time_left.append(self.spec.deadline_s - elapsed)
@@ -894,7 +937,14 @@ class Agent:
                 self._trace(state, "model_retry", error=repr(exc)[:300], retry=retry + 1, wait_s=wait)
                 self._sleep(wait)
 
+    def _step_limit(self, state):
+        if self._review:
+            return math.inf  # only the shared call budget and clocks apply
+        return state.step_limit if state.step_limit is not None else self.spec.max_steps
+
     def _past_deadline(self, state: RunState, start: float) -> bool:
+        if self._review and self._review.seconds_left() <= 0:
+            return True
         limit = self.spec.deadline_s
         return limit is not None and state.active_ms / 1000 + self._clock() - start >= limit
 
@@ -949,10 +999,10 @@ class Agent:
                 page += f'\n[More: read_evidence id={eid} offset={end}]'
             return ToolResult(True, page, None, 0)
         budget = self._budget_provider(task_id) if self._budget_provider else None
-        if budget and budget.seconds_left() <= 0:
+        if budget and budget.seconds_left() <= 0 and not (self._review and name == 'record_finding'):
             return _error('goal_deadline', 'Goal time expired; this tool call was not executed.')
         owner = bool(budget and '.' not in task_id and state.agent_id == budget.owner)
-        limit = state.step_limit if state.step_limit is not None else self.spec.max_steps
+        limit = self._step_limit(state)
         left = limit - state.steps + 1
         if budget:
             left = min(left, budget.remaining() + 1 - (0 if owner else budget.policy.reserve_calls))
@@ -994,10 +1044,13 @@ class Agent:
         budget = self._budget_provider(task_id) if name in WEB_TOOLS and self._budget_provider else None
         if budget and not budget.take_web(self.spec.agent_id):
             return _error('research_budget', 'Research limit reached. Use existing evidence; write required outputs with explicit uncertainties.')
+        timeout = self.spec.tool_timeout_s
+        if self._review:
+            timeout = min(timeout, max(1, int(self._review.seconds_left())))
         try:
             result = self._rt.execute_tool(
                 self.spec.agent_id, task_id, name, args,
-                timeout_s=self.spec.tool_timeout_s, approved=approved,
+                timeout_s=timeout, approved=approved,
             )
             if budget and (result.error_type == 'needs_approval' or result.output.startswith(WEB_CACHE_HEADERS)):
                 budget.refund_web(self.spec.agent_id)
@@ -1085,6 +1138,8 @@ class Agent:
                 recalled = ""
             if recalled.strip():
                 content += "\n\n## Lessons from your past tasks\n" + recalled.strip()
+        if self._review:
+            return {"role": "system", "content": content}
         if self.spec.context_chars:
             content += CONTEXT_GUIDANCE
         if self.spec.completion == 'finish':

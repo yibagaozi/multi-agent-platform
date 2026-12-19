@@ -33,8 +33,7 @@ _SHARED = (
     "brings main and the branch of whoever gave you the task into your branch, so their files "
     "are already here; when you finish or delegate, it saves your work to your branch. You "
     "don't need git_sync or git_submit for that. To use another teammate's work, merge their "
-    "branch with git_merge(branch=\"<their id>\"). When you finish, reply with a short summary "
-    "of what you did, the files you changed and the test result, and make no tool call."
+    "branch with git_merge(branch=\"<their id>\"). Finish with a short summary of work, files and test results."
 )
 
 _FILES = ("read_file", "write_file", "update_file", "delete_file", "list_dir")
@@ -59,9 +58,10 @@ PM = Role(
         "plus your branch, and the team saves their work for them, so never tell them to sync "
         "or submit. When code comes from more "
         "than one developer, bring in QA to merge their branches, test everything together and "
-        "publish main, and tell QA who built what. For a small job one developer already "
-        "tested, skip QA: merge their branch yourself with git_merge and publish it with "
-        "git_publish. QA and the developers fix bugs between themselves; you hear back when "
+        "publish main as a work assignment, and tell QA who built what. For one developer, "
+        "merge their branch yourself. Request an independent kind=review check on the integrated "
+        "software, address findings and publish with git_publish. QA and the developers fix bugs "
+        "in work assignments; you hear back when "
         "they are done or stuck. Teammates may ask you questions: answer from the goal and your "
         "plan, and only if the human must decide, ask them once with one clear question that "
         "carries the context. Never add requirements the human did not ask for. Finish with a "

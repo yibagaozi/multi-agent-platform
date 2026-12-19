@@ -25,6 +25,11 @@ PARAM_TYPES = {
     str: {"type": "string"},
     int: {"type": "integer"},
     list: {"type": "array", "items": {"type": "string"}},
+    list[dict]: {"type": "array", "minItems": 1, "items": {
+        "type": "object", "required": ["old", "new"], "additionalProperties": False,
+        "properties": {"old": {"type": "string", "minLength": 1}, "new": {"type": "string"},
+                       "count": {"type": "integer", "minimum": 1}},
+    }},
 }
 
 # First match wins, so subclasses come before their parents.

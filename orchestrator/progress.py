@@ -25,6 +25,12 @@ def _norm_path(raw: str) -> str | None:
     return norm
 
 
+def edit_path(args) -> str | None:
+    """Single and batch edits both target one top-level workspace path."""
+    path = args.get('path') if isinstance(args, dict) else None
+    return _norm_path(path) if isinstance(path, str) else None
+
+
 def _norm_branch(raw: str) -> str:
     branch = raw.strip()
     if branch.startswith('origin/'):
@@ -77,8 +83,7 @@ class TaskProgress:
 
     def observe(self, item: ToolOutcome):
         if item.name in ('write_file', 'update_file'):
-            raw_path = item.args.get('path') if isinstance(item.args, dict) else None
-            path = _norm_path(raw_path) if isinstance(raw_path, str) else None
+            path = edit_path(item.args)
             if not item.ok:
                 self.failed_edits += 1
                 self.last_edit_error = item.output_excerpt[:1000] or item.error_type

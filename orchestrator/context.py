@@ -37,13 +37,20 @@ def _compact_arguments(function, limit):
     if not isinstance(args, dict):
         function['arguments'] = '{}'
         return
-    for field in fields:
-        value = args.get(field)
-        if isinstance(value, str) and len(value) > limit:
-            digest = hashlib.sha256(value.encode()).hexdigest()[:12]
-            args[field] = (value[:120] + f'\n[Excerpt only, {len(value)} chars, sha256={digest}. '
-                           'Inspect the current file before editing.]\n' + value[-120:])
-            function['arguments'] = json.dumps(args, ensure_ascii=False)
+    items = args.get('edits') if function.get('name') == 'update_file' else None
+    changed = False
+    for item in items if isinstance(items, list) else [args]:
+        if not isinstance(item, dict):
+            continue
+        for field in fields:
+            value = item.get(field)
+            if isinstance(value, str) and len(value) > limit:
+                digest = hashlib.sha256(value.encode()).hexdigest()[:12]
+                item[field] = (value[:120] + f'\n[Excerpt only, {len(value)} chars, sha256={digest}. '
+                               'Inspect the current file before editing.]\n' + value[-120:])
+                changed = True
+    if changed:
+        function['arguments'] = json.dumps(args, ensure_ascii=False)
 
 
 def compact_messages(messages, first_new, references, evidence, *, max_chars,

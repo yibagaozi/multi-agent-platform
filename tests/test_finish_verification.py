@@ -786,4 +786,6 @@ def test_evaluation_prompt_scopes_reviews_and_keeps_parallel_production():
     assert 'even if you wrote it all yourself' in prompt and "requester's answers" in prompt
     assert 'follow every cost or fee through to the balances' in prompt
     assert 'sums and word counts yourself' in prompt
-    assert 'review_findings' in prompt and 'no review report file unless requested' in prompt
+    assert 'review_findings' in prompt and 'no review report file' in prompt
+    assert 'ONE delegate call' in prompt and 'kind: "review"' in prompt
+    assert 'headlines, summaries and tables' in prompt and 'Leave partial fixes open' in prompt

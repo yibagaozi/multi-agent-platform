@@ -1,6 +1,11 @@
 """File tools scoped to the agent's workspace."""
 
+import difflib
+import re
 import shutil
+import tempfile
+from itertools import islice
+from pathlib import Path
 
 from .. import config, sandbox
 from ..executor import Context, tool
@@ -33,13 +38,78 @@ def write_file(ctx: Context, path: str, content: str) -> str:
     return f"Wrote {path}"
 
 
+_MISSING = object()
+MAX_MATCH_LINES = 20
+
+
+def _match_error(text, old, expected, actual):
+    lines = []
+    if actual:
+        start, line = 0, 1
+        for match in islice(re.finditer(re.escape(old), text), MAX_MATCH_LINES):
+            line += text.count("\n", start, match.start())
+            lines.append(str(line))
+            start = match.start()
+        if actual > len(lines):
+            lines.append(f"{actual - len(lines)} more")
+    message = f"expected {expected}, found {actual} matches (lines: {', '.join(lines) or 'none'})"
+    if not actual:
+        anchor = max(old.split("\n"), key=len)
+        source = text.split("\n")
+        close = difflib.get_close_matches(anchor, source, n=1, cutoff=0.75)
+        if close:
+            message += f"; closest line {source.index(close[0]) + 1}: {close[0][:240]!r}"
+    return message
+
+
 @tool
-def update_file(ctx: Context, path: str, old: str, new: str) -> str:
-    """Replace the first occurrence of a snippet in a text file."""
-    text = ctx.path(path).read_text(encoding="utf-8")
-    if old not in text:
-        raise ToolError("invalid_args", f"Snippet not found in {path}")
-    return write_file(ctx, path, text.replace(old, new, 1))
+def update_file(ctx: Context, path: str, old: str = _MISSING, new: str = _MISSING,
+                count: int = _MISSING, edits: list[dict] = _MISSING) -> str:
+    """Replace old with new, or pass edits=[{old,new,count?},...]. Each must match exactly
+    count times (default 1, non-overlapping). Later edits see earlier replacements. All or nothing."""
+    if edits is _MISSING:
+        edits = [{"old": old, "new": new, "count": 1 if count is _MISSING else count}]
+    elif any(v is not _MISSING for v in (old, new, count)) or not isinstance(edits, list) or not edits:
+        raise ToolError("invalid_args", "Supply old/new and optional count OR a non-empty edits list.")
+
+    target = ctx.path(path)
+    with target.open(encoding="utf-8", newline="") as source:
+        original = source.read()
+    # read_file shows "\r\n" as "\n", so match in that form and put the file's own endings back.
+    crlf = 0 < original.count("\r\n") == original.count("\n")
+    if crlf:
+        original = original.replace("\r\n", "\n")
+    text = original
+    errors = []
+    for index, edit in enumerate(edits, 1):
+        if not isinstance(edit, dict) or edit.keys() - {"old", "new", "count"}:
+            errors.append(f"Edit {index}: expected {{old, new, count?}}")
+            continue
+        old, new, count = edit.get("old"), edit.get("new"), edit.get("count", 1)
+        if crlf and isinstance(old, str) and isinstance(new, str):
+            old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
+        if not isinstance(old, str) or not old or not isinstance(new, str) or old == new:
+            errors.append(f"Edit {index}: require non-empty old and a different new string")
+        elif type(count) is not int or count < 1:
+            errors.append(f"Edit {index}: count must be a positive integer")
+        elif (actual := text.count(old)) != count:
+            errors.append(f"Edit {index}: " + _match_error(text, old, count, actual))
+        else:
+            text = text.replace(old, new)
+    if errors:
+        raise ToolError("invalid_args", "File unchanged.\n" + "\n".join(errors))
+    if text == original:
+        raise ToolError("invalid_args", "Edits cancel out; file unchanged.")
+
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        staged.write_text(text.replace("\n", "\r\n") if crlf else text, encoding="utf-8", newline="")
+        shutil.copymode(target, staged)
+        staged.replace(target)
+    finally:
+        staged.unlink(missing_ok=True)
+    return f"Wrote {path}"
 
 
 @tool(critical=True)

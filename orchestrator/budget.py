@@ -9,6 +9,8 @@ DELEGATION_CUTOFF_S = 90
 CLOSING_S = 60
 OWNER_FINAL_S = 20
 DELEGATE_FINAL_S = 30
+MIN_REVIEW_S = 45  # a shorter review is refused
+REVIEW_RESERVE_S = 150  # left to the lead for fixing and delivering
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,7 @@ class GoalPolicy:
     recovery_rounds: int = 0  # raw API opt-in; evaluation profiles enable bounded repair
     recovery_calls: int = 16
     recovery_seconds: float = 120
+    review_seconds: float = 180
 
     def __post_init__(self):
         for name in ('max_model_calls', 'reserve_calls', 'max_subtasks',
@@ -35,6 +38,9 @@ class GoalPolicy:
             raise ValueError('reserve_calls must be smaller than max_model_calls')
         if isinstance(self.active_seconds, bool) or not math.isfinite(self.active_seconds) or self.active_seconds <= 0:
             raise ValueError('active_seconds must be positive')
+        if (isinstance(self.review_seconds, bool) or not isinstance(self.review_seconds, (int, float))
+                or not math.isfinite(self.review_seconds) or self.review_seconds < MIN_REVIEW_S):
+            raise ValueError(f'review_seconds must be finite and at least {MIN_REVIEW_S}')
         if self.recovery_rounds and self.recovery_calls < 2:
             raise ValueError('recovery_calls must be at least two')
         if isinstance(self.recovery_seconds, bool) or not math.isfinite(self.recovery_seconds) or self.recovery_seconds <= 0:

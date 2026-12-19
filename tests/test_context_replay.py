@@ -114,13 +114,15 @@ def test_replay_matches_prior_content_across_tools_and_expires_resolved_edits(tm
     for i, (name, path, output, ok) in enumerate([
         ('web_fetch', '', 'source\r\ntext  ', True),
         ('read_evidence', '', 'source\ntext', True),
-        ('update_file', './a', 'bad anchor', False),
+        ('update_file', '/workspace/./a', 'bad anchor', False),
         ('write_file', 'b', 'wrote b', True),
         ('write_file', 'a', 'wrote a', True),
     ]):
         emit('model_request', messages=raw, raw_messages=raw)
         raw += exchange(name, str(i), output)
         args = {'id': 'a:3'} if name == 'read_evidence' else {'path': path}
+        if name == 'update_file':
+            args['edits'] = [{'old': 'a', 'new': 'b'}]
         emit('tool_result', name=name, args=args, ok=ok, message=raw[-1])
     emit('model_request', messages=raw, raw_messages=raw)
     emit('agent_finish')
@@ -130,3 +132,17 @@ def test_replay_matches_prior_content_across_tools_and_expires_resolved_edits(tm
         assert c['reads_total'] == c['reads'] == 1 and c['range_total'] == 0
         assert c['edit_total'] == c['edit'] == 2
         assert c['edit_facts_total'] == c['edit_facts'] == 1
+
+
+def test_batch_edit_compaction_preserves_structure_and_path():
+    from orchestrator.context import _compact_arguments
+    from orchestrator.progress import edit_path
+
+    args = {'path': '/workspace/./doc', 'edits': [{'old': 'a' * 4000, 'new': 'b' * 5000, 'count': 2},
+                                                 {'old': 'small', 'new': ''}]}
+    fn = {'name': 'update_file', 'arguments': json.dumps(args)}
+    _compact_arguments(fn, 800)
+    view = json.loads(fn['arguments'])
+    assert edit_path(view) == 'doc' and view['edits'][1] == args['edits'][1]
+    assert view['edits'][0]['count'] == 2
+    assert all('sha256' in view['edits'][0][key] for key in ('old', 'new'))

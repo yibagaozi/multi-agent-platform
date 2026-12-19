@@ -3,15 +3,14 @@ import copy
 from orchestrator.budget import GoalPolicy
 
 EXECUTION_PROMPT = '''
-Delivery priority: identify the minimum required outputs and write runnable/useful versions
-before optional research, extra analyses, decoration or strict word-count polishing. If an
-HTML artifact is required, write a usable HTML file early. Never claim a file exists until
-it has been written. Gather essential preference questions in one ask_human call. Retain
-temporary checks in .validation/ or .scratch/ until delivery; defer optional cleanup.
-Use the budget displayed each turn. Parallelize independent production work. For any
-independent check, the lead assigns one focused reviewer after the relevant work is saved.
-Do not repeat completed checks. Call `finish` alone with saved paths, checks run, your own
-open_issues and any review_findings. Account for each teammate issue as resolved or open.
+Use the displayed budget. Save usable required outputs (including HTML) before optional research,
+decoration or polishing. Claim only existing files. Batch questions in one ask_human call.
+Keep temporary checks in .validation/ or .scratch/ until delivery. Defer optional cleanup.
+Parallelize independent production work. Agree on assumptions, data, units and formats, then
+assign separate files or sections together in ONE delegate call. Merge before kind="review".
+After fixes, search all delivered files for the claim, including headlines, summaries and tables.
+Only resolve fully corrected findings. Leave partial fixes open. Call `finish` alone with saved
+paths, actual checks, open_issues and review_findings. Account for each teammate issue by ID.
 Keep `summary` concise: lead with the outcome, list at most three main deliverables, then one
 short check/limitation note. Use Markdown bold and short bullets. Put detailed analysis in the
 deliverable files. Never claim unrun checks or omit material failed checks.

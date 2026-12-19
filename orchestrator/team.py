@@ -52,7 +52,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from .agent import Agent, AgentSpec, HumanRequest, InternalTool, MemoryProvider, RunResult, ToolContext
-from .budget import GoalBudget, GoalPolicy
+from .budget import MIN_REVIEW_S, REVIEW_RESERVE_S, GoalBudget, GoalPolicy
 from .continuation import is_continue
 from .contracts import RuntimeAPI, ToolResult
 from .delivery import handoff as delivery_handoff, inventory, workspace_digest
@@ -77,6 +77,7 @@ from .handoff import (
 )
 from .finish import named_issue_ids
 from .progress import TaskProgress
+from .review import Review, _LOCAL_ISSUE_LABEL
 from .roles import DEFAULT_TEAM, Role
 from .tracing import TraceCallback, emit
 
@@ -92,13 +93,6 @@ Listener = Callable[[str, str], None]  # (speaker, text), for showing the conver
 NO_HUMAN = ("No human is available right now. Make a reasonable assumption, say what you "
             "assumed, and continue.")
 NO_RESULT_YET = "No result yet: this call is still in progress."
-# A teammate's own label on an issue ("R1: ...", "[R2a] ...", "R3 (blocker): ..."), dropped before this
-# side numbers the issue. Left alone: ranges ("R1–R5 remain"), versions ("R2.5") and names ("R2 bucket").
-_LOCAL_ISSUE_LABEL = re.compile(
-    r"^(?:[\[(]R\d+[a-z]?[\])](?:\s*[:：、]|\.(?=\s)|\s*[–—-](?=\s))?"
-    r"|R\d+[a-z]?(?:\s*[:：、)]|\.(?=\s)|\s+[–—-](?=\s+(?!R\d))"
-    r"|(?=\s*\((?:blocker|critical|major|high|medium|moderate|should[- ]fix|minor|low|nit|reported by)\b[^()]*\)\s*[:：])))"
-    r"\s*", re.I)
 
 ASK_PM_SCHEMA = {
     "type": "function",
@@ -327,7 +321,7 @@ class Team:
 
     def _run_task(self, agent_id: str, task_id: str, text: str, *, kind: str, start: float | None = None,
                   subject: str | None = None, base: str | None = None,
-                  continuation: str | None = None) -> RunResult:
+                  continuation: str | None = None, review: Review | None = None) -> RunResult:
         """Run a task on `agent_id` once it is free.
 
         `subject` names its commits (default: text); `base` is the delegator, whose branch the
@@ -342,6 +336,7 @@ class Team:
             with self._lock:
                 if continuation is None:
                     self._goal_records[task_id] = new_goal_record(agent_id, text, start)
+                    self._goal_records[task_id]['request'] = subject or text
                 goal_data = self._goal_records[task_id]
                 start = goal_data['start']
         elif task_id.split('.')[0] in self._goal_records:
@@ -350,10 +345,13 @@ class Team:
         emit(self._on_trace, "task_resume" if continuation is not None else "task_start", agent_id, task_id,
              kind=kind, text=text, parent_task_id=task_id.rsplit(".", 1)[0] if kind == "subtask" else None)
         # A continuation starts its own clock after admission, even if the old deadline expired.
-        if not self._claim(agent_id, self._budget(task_id) if continuation is None else None):
+        queue_budget = review or self._budget(task_id)
+        if not self._claim(agent_id, queue_budget if continuation is None else None):
             res = RunResult(False, "queue_timeout",
                             f"{agent_id} stayed busy for {self.queue_timeout_s:g} s, so this task never started.",
                             0, 0, {"prompt_tokens": 0, "completion_tokens": 0}, progress=TaskProgress())
+            if review:
+                res = dataclasses.replace(res, output='Review stopped early in queue. No checks ran.')
             if kind == 'goal':
                 if continuation is not None:
                     res = dataclasses.replace(goal_data['result'], stop_reason='queue_timeout', output=res.output)
@@ -392,7 +390,7 @@ class Team:
             seg_before = workspace_digest(self._rt, agent_id) if (kind == 'goal' and continuation is not None and budget) else None
             attempt_facts = []
             for _ in range(attempts):
-                res = self._attempt(member, task_id, prompt,
+                res = self._attempt(member, task_id, prompt, review=review,
                                     max_steps=budget.policy.recovery_calls if continuation is not None else None)
                 attempt_facts.append(res.progress)
                 # Only a failed model call is worth a fresh start. Out of time, out of steps
@@ -427,7 +425,9 @@ class Team:
                 with self._lock:
                     self._goal_records[task_id.split('.')[0]]['checks'].extend(res.tool_checks)
             # Still claimed, so no other task is writing to this workspace while it is saved.
-            saved = save_workspace(self._rt, agent_id, task_id, subject or text) if _keeps_work(res) else None
+            saved = None
+            if not review and _keeps_work(res):
+                saved = save_workspace(self._rt, agent_id, task_id, subject or text)
             progress = TaskProgress.combine(attempt_facts)
             if need_digest and before is not None:
                 progress.compare_workspace(before, workspace_digest(self._rt, agent_id))
@@ -439,11 +439,11 @@ class Team:
                 with self._lock:
                     goal_data['result'] = res
             if kind == "subtask":
-                handoff = subtask_handoff(agent_id, res, saved)
+                handoff = '' if review else subtask_handoff(agent_id, res, saved)
                 if budget and res.stop_reason in {'empty_final', 'max_steps', 'deadline', 'unverified_finish'}:
                     budget.note_interruption(agent_id)
                 # The facts header already reports unchanged files for successful read-only tasks.
-                if (budget and progress.changed_paths == [] and progress.deleted_paths == []
+                if (not review and budget and progress.changed_paths == [] and progress.deleted_paths == []
                         and (not res.ok or progress.failed_edits)):
                     handoff += ('\nNo visible deliverable files changed during this assignment. '
                                 'If an edit was required, verify it and implement missing work before delivery.')
@@ -513,7 +513,8 @@ class Team:
             self._free.notify_all()
 
     def _attempt(self, member: Member, task_id: str, prompt: str, *,
-                 fork: list[dict] | None = None, max_steps=None, pm_consultation: bool = False) -> RunResult:
+                 fork: list[dict] | None = None, max_steps=None, pm_consultation: bool = False,
+                 review: Review | None = None) -> RunResult:
         """Run one task on `member`, pausing for the human as often as it asks.
 
         With `fork`, the run continues from that conversation instead of the member's history
@@ -524,11 +525,19 @@ class Team:
             root = task_id.split('.')[0]
             with self._lock:
                 scope = self._goal_scopes.get(root)
-                answers = [text for owner, text in self._human_answers
-                           if owner is None or scope is not None and owner == scope]
+                answers = [text for owner, text, answered in self._human_answers
+                           if (answered or review) and (owner is None or owner == scope)]
+                if review:
+                    request = self._goal_records[root]['request']
+                    fork = []  # no previous production or private conversation in a review
                 history = list(member.history) if fork is None else fork
                 history_goal = member.history_goal
-            if answers:
+            agent = member.agent
+            if review:
+                agent = agent.reviewer(review)
+                dialogue = '\n'.join(answers) or 'No human answers received.'
+                prompt = f'Original request:\n{request}\n\nHuman questions and answers:\n{dialogue}\n\n{prompt}'
+            elif answers:
                 prompt += '\n\nConfirmed human requirements in this scenario:\n' + '\n'.join(answers)
             settings = {'max_steps': max_steps} if max_steps is not None else {}
             if pm_consultation:
@@ -537,14 +546,19 @@ class Team:
                 # Keep conversation and handoffs across related goals, but never inject
                 # another goal's tool observations or read_evidence calls into this one.
                 history = [m for m in history if m['role'] != 'tool' and not m.get('tool_calls')]
-            res = member.agent.run(task_id, prompt, history=history, **settings)
+            res = agent.run(task_id, prompt, history=history, **settings)
             while res.waiting_for_human:
                 reply = self._ask(member.agent_id, res.suspension.request, task_id=task_id)
-                res = member.agent.resume(res.suspension, **reply)
+                res = agent.resume(res.suspension, **reply)
         except Exception as exc:  # a bug here must cost one task, not the session or the eval run
             log.exception("task %s on %s crashed", task_id, member.agent_id)
-            return RunResult(False, "crash", f"Crashed: {exc!r}", 0, 0,
-                             {"prompt_tokens": 0, "completion_tokens": 0})
+            crash = RunResult(False, "crash", f"Crashed: {exc!r}", 0, 0,
+                              {"prompt_tokens": 0, "completion_tokens": 0})
+            if review:
+                crash = dataclasses.replace(
+                    crash, output=f"{crash.output}\n{review.interrupted('crash', {})}",
+                    verification={'status': 'unverified', 'review_findings': list(review.findings)})
+            return crash
         if fork is None:
             with self._lock:
                 member.history = _recent(history + res.new_messages, self.history_limit)
@@ -565,10 +579,11 @@ class Team:
         answer = str(reply.get("answer") or "")
         if request.kind == "approval":
             return {"approved": bool(reply.get("approved")), "answer": answer}
-        if answer and answer != NO_HUMAN:
-            with self._lock:
-                scope = self._goal_scopes.get(task_id.split('.')[0]) if task_id else agent_id
-                self._human_answers.append((scope, request.prompt + '\nHuman answer: ' + answer))
+        answered = bool(answer.strip()) and answer != NO_HUMAN
+        with self._lock:
+            scope = self._goal_scopes.get(task_id.split('.')[0]) if task_id else agent_id
+            exchange = request.prompt + '\nHuman answer: ' + (answer if answered else 'No human answer received.')
+            self._human_answers.append((scope, exchange, answered))
         return {"answer": answer}
 
     def _log_task(self, kind: str, agent_id: str, task_id: str, start: float, text: str, res: RunResult,
@@ -602,28 +617,34 @@ class Team:
 
         assignments = args.get("assignments")
         if assignments is None and "agent" in args:  # accept the single form too
-            assignments = [{"agent": args.get("agent"), "task": args.get("task")}]
+            assignments = [args]
         if not isinstance(assignments, list) or not assignments:
             return _fail("invalid_args", "`assignments` must list at least one {agent, task}.")
 
         allowed = self.members[ctx.agent_id].delegates_to
         jobs: list[tuple[str, str]] = []
+        review_targets = set()
         for item in assignments:
             target = item.get("agent") if isinstance(item, dict) else None
             task = item.get("task") if isinstance(item, dict) else None
             if target == ctx.agent_id:
                 return _fail("invalid_args", "You cannot delegate to yourself; do it, or pick a teammate.")
-            if target not in allowed:
+            if not isinstance(target, str) or target not in allowed:
                 return _fail("invalid_args", f"You cannot delegate to `{target}`. You can delegate to: "
                                              f"{', '.join(sorted(allowed))}.")
             if not isinstance(task, str) or not task.strip():
                 return _fail("invalid_args", f"The task for `{target}` must describe the work to do.")
+            if item.get('kind', 'work') not in ('work', 'review'):
+                return _fail("invalid_args", "Assignment kind must be work or review.")
+            if item.get('kind') == 'review':
+                review_targets.add(target)
             jobs.append((target, task.strip()))
         names = [target for target, _ in jobs]
         if len(set(names)) != len(names):
             return _fail("invalid_args", "Give each parallel task a different teammate.")
 
         delegated_at = time.time()
+        parts = []
         with self._lock:
             # Check and record in one step, so two threads can't each pass the check and then
             # add edges that close a cycle together.
@@ -633,6 +654,16 @@ class Team:
                                  f"{target} is waiting on you, directly or through a teammate, so waiting "
                                  f"for {target} would never end. Put what you need from them in your reply instead.")
             budget = self._budget(ctx.task_id)
+            reviews = {target: Review(budget) for target in review_targets}
+            if any(r.duration < MIN_REVIEW_S for r in reviews.values()):
+                message = (f"Too little time for an independent review (under {MIN_REVIEW_S}s after reserving "
+                           f"{REVIEW_RESERVE_S}s). "
+                           "Check the most important items yourself and report that no independent check was made.")
+                jobs = [(target, task) for target, task in jobs if target not in reviews]
+                if not jobs:
+                    return _fail('goal_budget', message)
+                names = [target for target, _ in jobs]
+                parts.append(message)
             rejection = budget.assign(jobs) if budget else None
             if rejection:
                 return _fail('goal_budget', rejection)
@@ -645,11 +676,11 @@ class Team:
             target, sub_id, task = job
             self._post(ctx.agent_id, f"@{target} {task}")
             res = self._run_task(target, sub_id, f"Task from {ctx.agent_id}:\n{task}", kind="subtask",
-                                 start=delegated_at, subject=task, base=ctx.agent_id)
+                                 start=delegated_at, subject=task, base=ctx.agent_id,
+                                 review=reviews.get(target))
             self._post(target, res.output)
             return target, sub_id, res
 
-        parts = []
         try:
             # The teammates start from the team repository, so whatever the delegator has
             # written so far must be on its branch before they do.
@@ -710,7 +741,12 @@ class Team:
                         record = self._goal_records.get(ctx.task_id.split('.')[0])
                         if record is not None:
                             record['interrupted_subtasks'].append(note)
-            if review:
+            if target in reviews:
+                review, notes = reviews[target].split(review)
+                if notes:
+                    parts.append(f"{target} — additional notes (no IDs, may repeat findings below):\n"
+                                 + "\n".join("- " + text for text in notes))
+            if review or target in reviews:
                 findings.extend((target, sub_id, text) for text in review)
                 # An open issue naming an ID its own teammate reported is a finding passed up, not a limit.
                 below = {item['id'] for item in self._issues(sub_id)}
@@ -736,8 +772,8 @@ class Team:
                     issues.append(added[-1])
             lines = "\n".join(f"- {item['id']} ({item['from']}): {_clip(item['text'], 400)}" for item in added)
             parts.append("Issues your teammates reported back:\n" + lines + "\nBefore you deliver, fix each one "
-                         "or decide to leave it open. Use targeted edits rather than rewriting a reviewed file, "
-                         "and add no fact, number or superlative that your sources do not support. In finish, "
+                         "wherever it occurs across all delivered files, including headlines, summaries and tables. "
+                         "Leave partial fixes open. Make targeted edits and avoid unsupported claims. In finish, "
                          "account for every ID: fixed ones in resolved_issues (\"R1: what you changed\"), the rest "
                          "in open_issues (\"R2: why it stays open\").")
         if waiting and waiting.answered:  # said in a side run, so this run has not seen it yet
@@ -835,16 +871,11 @@ def _delegate_schema(targets: list[tuple[str, Role]]) -> dict:
         "function": {
             "name": DELEGATE,
             "description": (
-                f"Hand work to teammates and wait until they finish. Teammates: {roster}. Several "
-                "assignments in one call run in parallel, each on a different teammate. They cannot "
-                "see your conversation, so each task must be self-contained: inputs, file names, "
-                "and what to hand back. Your work so far is saved to your branch first, and each "
-                "teammate starts from main plus your branch, so the files you wrote reach them. "
-                "Their work is saved to their own branches; nobody needs to sync or submit. "
-                "You wait for the slowest one, so hand out the work as soon as the plan is clear "
-                "instead of doing it yourself first, put every piece that can run at once in one "
-                "call, and keep each task to what the goal needs. Checking work that is still being "
-                "done goes in a later call, to one teammate, naming what to check."
+                f"Delegate and wait for all results. Teammates: {roster}. Fix shared assumptions, data, units "
+                "and formats first. Assign independent parts to different teammates in ONE call, with separate "
+                "outputs. Each starts from main plus your saved branch. Merge work branches after they finish. "
+                "For a later independent check use kind=review. Name files and checks. The program supplies the "
+                "request and human answers. Reviewers return findings only, with no branch to merge."
             ),
             "parameters": {
                 "type": "object",
@@ -857,6 +888,7 @@ def _delegate_schema(targets: list[tuple[str, Role]]) -> dict:
                             "properties": {
                                 "agent": {"type": "string", "enum": [a for a, _ in targets],
                                           "description": "Who should do it."},
+                                "kind": {"type": "string", "enum": ["work", "review"], "default": "work"},
                                 "task": {"type": "string",
                                          "description": "What to do, with every detail needed and what to hand back."},
                             },

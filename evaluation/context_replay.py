@@ -16,6 +16,7 @@ from math import ceil
 from pathlib import Path
 
 from orchestrator.agent import _evidence_detail, _norm_path
+from orchestrator.progress import edit_path
 from orchestrator.context import (
     _compact_arguments,
     _excerpt,
@@ -235,7 +236,7 @@ class Attempt:
             if name == 'delegate':
                 self.notes[message['tool_call_id']] += message['content'].count(WARNING)
             if name in ('write_file', 'update_file'):
-                path = _norm_path(args['path']) if isinstance(args, dict) and args.get('path') else None
+                path = edit_path(args)
                 if eid:
                     self.evidence[eid]['edit_path'] = path
                 if ok and path:

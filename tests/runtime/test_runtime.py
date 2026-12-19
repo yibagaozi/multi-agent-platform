@@ -378,3 +378,54 @@ def test_reasoning_usage_is_reported_when_the_provider_gives_it(monkeypatch, ext
 def test_stalled_request_is_not_retried_by_the_connection_pool():
     # chat() and its caller decide about asking again; stacked read retries would multiply waits.
     assert llm._retry.read == 0
+
+
+def test_update_file_exact_counts_and_atomic_diagnostics():
+    path = 'report.txt'
+    original = 'Hello, world!\nitem item\nitem\nlast line'
+    assert run('write_file', path=path, content=original).ok
+    failed = run('update_file', path=path, edits=[
+        {'old': 'last', 'new': 'final'}, {'old': 'item', 'new': 'row'},
+        {'old': 'Hello world!', 'new': 'Hi!'}])
+    assert failed.error_type == 'invalid_args'
+    assert 'Edit 2: expected 1, found 3 matches (lines: 2, 2, 3)' in failed.output
+    assert 'Edit 3: expected 1, found 0' in failed.output and "closest line 1: 'Hello, world!'" in failed.output
+    assert not run('update_file', path=path, old='item', new='row').ok
+    assert run('read_file', path=path).output == original
+    assert run('update_file', path=path, old='item', new='row', count=3).ok
+    assert run('read_file', path=path).output == original.replace('item', 'row')
+
+
+def test_ordered_batch_reuses_prior_output_and_nonoverlapping_matches():
+    schema = next(s['function'] for s in runtime.list_tools() if s['function']['name'] == 'update_file')
+    assert schema['parameters']['properties']['edits']['items']['required'] == ['old', 'new']
+    assert run('write_file', path='a', content='aaaaa').ok
+    assert run('update_file', path='a', edits=[
+        {'old': 'aa', 'new': 'bb', 'count': 2}, {'old': 'bba', 'new': 'c'}]).ok
+    assert run('read_file', path='a').output == 'bbc'
+
+
+@pytest.mark.parametrize('args', [
+    {'old': '', 'new': 'x'}, {'old': 'a', 'new': 'a'}, {'old': 'a'},
+    {'old': 'a', 'new': 'b', 'count': True}, {'old': 'a', 'new': 'b', 'count': 0},
+    {'edits': []}, {'edits': [42]}, {'edits': None}, {'edits': [{'old': 'a', 'new': None}]},
+    {'old': 'a', 'new': 'b', 'edits': [{'old': 'a', 'new': 'b'}]},
+    {'edits': [{'old': 'a', 'new': 'b'}, {'old': 'b', 'new': 'a'}]},
+])
+def test_invalid_edits_never_write(args):
+    assert run('write_file', path='a', content='a').ok
+    assert run('update_file', path='a', **args).error_type == 'invalid_args'
+    assert run('read_file', path='a').output == 'a'
+
+
+def test_update_file_keeps_line_endings():
+    assert run("write_file", path="crlf.txt", content="one\r\ntwo\r\nthree\r\n").ok
+    assert run("update_file", path="crlf.txt", old="one\ntwo", new="1\n2").ok
+    assert run("update_file", path="crlf.txt", old="2\r\nthree", new="2\r\n3").ok
+    assert "b'1\\r\\n2\\r\\n3\\r\\n'" in run("run_python", code="print(open('crlf.txt','rb').read())").output
+
+
+def test_update_file_error_lists_stay_short():
+    assert run("write_file", path="a", content="a\n" * 10000).ok
+    failed = run("update_file", path="a", edits=[{"old": "a", "new": "b"}, {"old": "missing", "new": "x"}])
+    assert "19, 20, 9980 more)" in failed.output and "Edit 2: expected 1, found 0" in failed.output
