@@ -782,6 +782,8 @@ def test_evaluation_prompt_scopes_reviews_and_keeps_parallel_production():
 
     prompt = ' '.join((HARNESS_PROMPT + EXECUTION_PROMPT).split())
     assert 'Parallelize independent production work' in prompt
-    assert 'one focused independent check' in prompt and 'software behavior' in prompt
+    assert 'you must delegate one focused independent check' in prompt
+    assert 'even if you wrote it all yourself' in prompt and "requester's answers" in prompt
+    assert 'follow every cost or fee through to the balances' in prompt
     assert 'sums and word counts yourself' in prompt
     assert 'review_findings' in prompt and 'no review report file unless requested' in prompt
